@@ -6,6 +6,28 @@ import extract from 'png-chunks-extract';
 import PNGtext from 'png-chunk-text';
 
 /**
+ * Decodes a PNG text chunk without concatenating a string for each byte.
+ * @param {Uint8Array} data PNG tEXt chunk data.
+ * @returns {{ keyword: string, text: string }} Decoded keyword and text.
+ */
+function decodeTextChunk(data) {
+    const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const separator = bytes.indexOf(0);
+    if (separator === -1) {
+        return { keyword: bytes.toString('latin1'), text: '' };
+    }
+
+    if (bytes.indexOf(0, separator + 1) !== -1) {
+        throw new Error('Invalid NULL character found. 0x00 character is not permitted in tEXt content');
+    }
+
+    return {
+        keyword: bytes.toString('latin1', 0, separator),
+        text: bytes.toString('latin1', separator + 1),
+    };
+}
+
+/**
  * Writes Character metadata to a PNG image buffer.
  * Writes only 'chara', 'ccv3' is not supported and removed not to create a mismatch.
  * @param {Buffer} image PNG image buffer
@@ -18,8 +40,8 @@ export const write = (image, data) => {
 
     // Remove existing tEXt chunks
     for (const tEXtChunk of tEXtChunks) {
-        const data = PNGtext.decode(tEXtChunk.data);
-        if (data.keyword.toLowerCase() === 'chara' || data.keyword.toLowerCase() === 'ccv3') {
+        const { keyword } = decodeTextChunk(tEXtChunk.data);
+        if (keyword.toLowerCase() === 'chara' || keyword.toLowerCase() === 'ccv3') {
             chunks.splice(chunks.indexOf(tEXtChunk), 1);
         }
     }
@@ -54,7 +76,7 @@ export const write = (image, data) => {
 export const read = (image) => {
     const chunks = extract(new Uint8Array(image));
 
-    const textChunks = chunks.filter((chunk) => chunk.name === 'tEXt').map((chunk) => PNGtext.decode(chunk.data));
+    const textChunks = chunks.filter((chunk) => chunk.name === 'tEXt').map((chunk) => decodeTextChunk(chunk.data));
 
     if (textChunks.length === 0) {
         console.error('PNG metadata does not contain any text chunks.');
