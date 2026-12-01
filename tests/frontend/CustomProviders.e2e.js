@@ -7,6 +7,8 @@ import http from 'node:http';
 const dataRoot = process.env.ST_TEST_DATA_ROOT;
 // eslint-disable-next-line playwright/no-skipped-test -- Refuse fixture/key writes unless the runner explicitly selects disposable data.
 test.skip(!dataRoot, 'Set ST_TEST_DATA_ROOT to the disposable server data directory.');
+// These tests share the disposable server's default-user settings.
+test.describe.configure({ mode: 'default' });
 const owner = 'third-party/custom-provider-extension';
 let upstream;
 let root;
@@ -879,4 +881,32 @@ test('Custom setup and Profile journey through the installed extension', async (
     await page.screenshot({ path: 'artifacts/browser/custom-provider-controls-desktop.png' });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.screenshot({ path: 'artifacts/browser/custom-provider-controls-mobile.png' });
+});
+
+test('a bound Custom preset reconnects and loads models', async ({ page }) => {
+    await openCustom(page);
+    const endpoint = `${root}/bound-preset/v1`;
+    const presetName = 'Bound Custom reconnect';
+    await page.evaluate(async ({ endpoint, presetName }) => {
+        const { getChatCompletionPreset, getPresetApplicationPromise, oai_settings, refreshCustomConnection } = await import('/scripts/openai.js');
+        const { getPresetManager } = await import('/scripts/preset-manager.js');
+        delete oai_settings.custom_provider_state;
+        refreshCustomConnection();
+        oai_settings.bind_preset_to_connection = false;
+        await getPresetManager('openai').savePreset(presetName, { ...getChatCompletionPreset(), custom_url: endpoint, custom_model: '', custom_include_headers: '' });
+        await getPresetApplicationPromise();
+        oai_settings.bind_preset_to_connection = true;
+    }, { endpoint, presetName });
+
+    const [status] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith('/chat-completions/status') && response.request().postDataJSON()?.custom_url === endpoint, { timeout: 10_000 }),
+        page.evaluate(async presetName => {
+            const manager = (await import('/scripts/preset-manager.js')).getPresetManager('openai');
+            await manager.selectPreset(manager.findPreset(presetName));
+        }, presetName),
+    ]);
+    expect(status.ok()).toBe(true);
+    await expect(page.locator('#model_custom_select option[value="second-model"]')).toHaveCount(1);
+    await expect.poll(() => page.evaluate(async () => (await import('/script.js')).online_status)).toBe('Valid');
+    await expect(page.locator('#api_button_openai')).not.toHaveClass(/\bdisabled\b/);
 });
