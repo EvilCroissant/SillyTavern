@@ -2315,6 +2315,8 @@ function refreshDepthDependentRegex() {
         );
         if (previous.message === message && changed) {
             updateMessageElement(message, { messageId, messageElement: $(element), messageDepth: depth, deferCodeHighlighting: true });
+            // The message node stays in place, so Tavern Helper's DOM observer misses this redraw.
+            void eventSource.emit('TH_REQUEST_RENDER_MESSAGE', messageId);
         } else {
             renderedMessageDepths.set(element, { message, depth });
         }

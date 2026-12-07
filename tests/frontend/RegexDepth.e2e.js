@@ -64,6 +64,15 @@ test.describe('Display regex depth updates', () => {
         await prepareChat(page);
         await expect(textAt(page, 0)).toHaveText('Chapter 0');
         const unchangedNode = await textAt(page, 1).evaluateHandle(element => element.firstChild);
+        const renderRequests = await page.evaluateHandle(() => {
+            const { eventSource } = window.SillyTavern.getContext();
+            const requests = [];
+            eventSource.on('TH_REQUEST_RENDER_MESSAGE', messageId => {
+                const text = document.querySelector(`#chat > .mes[mesid="${messageId}"] .mes_text`).textContent.trim();
+                requests.push({ messageId, text });
+            });
+            return requests;
+        });
 
         await appendMessage(page);
 
@@ -71,10 +80,12 @@ test.describe('Display regex depth updates', () => {
         await expect(textAt(page, 1)).toHaveText('Chapter 1');
         expect(await textAt(page, 1).evaluate((element, node) => element.firstChild === node, unchangedNode)).toBe(true);
         expect(await page.evaluate(() => window.SillyTavern.getContext().chat[0].mes)).toBe('Chapter 0');
+        expect(await renderRequests.jsonValue()).toEqual([{ messageId: 0, text: '' }]);
 
         await page.evaluate(async () => (await import('./script.js')).deleteLastMessage());
 
         await expect(textAt(page, 0)).toHaveText('Chapter 0');
+        expect(await renderRequests.jsonValue()).toEqual([{ messageId: 0, text: '' }, { messageId: 0, text: 'Chapter 0' }]);
     });
 
     test('updates both ends of a bounded depth range', async ({ page }) => {
