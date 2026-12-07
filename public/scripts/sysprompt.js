@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { Fuse } from '../lib.js';
 
 import { saveSettingsDebounced } from '../script.js';
@@ -23,12 +24,14 @@ const $contentBlock = $('#SystemPromptBlock');
 async function migrateSystemPromptFromInstructMode() {
     if ('system_prompt' in power_user.instruct) {
         const prompt = String(power_user.instruct.system_prompt);
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        const existingPromptName = catalog ? await catalog.findContent(system_prompts, prompt) : system_prompts.find(x => x.content === prompt)?.name;
+        catalog?.assertActive();
         delete power_user.instruct.system_prompt;
         power_user.sysprompt.enabled = power_user.instruct.enabled;
         power_user.sysprompt.content = prompt;
         power_user.sysprompt.post_history = '';
-
-        const existingPromptName = system_prompts.find(x => x.content === prompt)?.name;
 
         if (existingPromptName) {
             power_user.sysprompt.name = existingPromptName;
@@ -78,7 +81,10 @@ export async function checkForSystemPromptInInstructTemplate(name, template) {
         return;
     }
     if ('system_prompt' in template && template.system_prompt) {
-        const existingName = system_prompts.find(x => x.content === template.system_prompt)?.name;
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        const existingName = catalog ? await catalog.findContent(system_prompts, template.system_prompt) : system_prompts.find(x => x.content === template.system_prompt)?.name;
+        catalog?.assertActive();
         const html = await renderTemplateAsync('migrateInstructPrompt', { prompt: template.system_prompt, existing: existingName });
         const confirm = await callGenericPopup(html, POPUP_TYPE.CONFIRM);
         if (confirm) {
@@ -160,27 +166,34 @@ export function initSystemPrompts() {
         saveSettingsDebounced();
     });
 
-    $select.on('change', async function () {
-        if (!power_user.sysprompt.enabled) {
-            $enabled.prop('checked', true).trigger('input');
-        }
-
-        const name = String($(this).val());
-        const prompt = system_prompts.find(p => p.name === name);
-        if (prompt) {
-            $content.val(prompt.content || '');
-            $postHistory.val(prompt.post_history || '');
-
-            if (!CSS.supports('field-sizing', 'content')) {
-                await resetScrollHeight($content);
-                await resetScrollHeight($postHistory);
+    $select.on('change', function () {
+        const apply = async (_body, applied) => {
+            const token = catalog?.token('sysprompt');
+            if (!power_user.sysprompt.enabled) {
+                $enabled.prop('checked', true).trigger('input');
             }
 
-            power_user.sysprompt.name = name;
-            power_user.sysprompt.content = prompt.content || '';
-            power_user.sysprompt.post_history = prompt.post_history || '';
-        }
-        saveSettingsDebounced();
+            const name = String($(this).val());
+            const prompt = system_prompts.find(p => p.name === name);
+            if (prompt) {
+                $content.val(prompt.content || '');
+                $postHistory.val(prompt.post_history || '');
+
+                if (!CSS.supports('field-sizing', 'content')) {
+                    await resetScrollHeight($content);
+                    if (catalog && !catalog.isCurrent('sysprompt', token)) return;
+                    await resetScrollHeight($postHistory);
+                    if (catalog && !catalog.isCurrent('sysprompt', token)) return;
+                }
+
+                power_user.sysprompt.name = name;
+                power_user.sysprompt.content = prompt.content || '';
+                power_user.sysprompt.post_history = prompt.post_history || '';
+            }
+            saveSettingsDebounced();
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('sysprompt', system_prompts.find(x => x.name === String($(this).val())), system_prompts, apply) : apply();
     });
 
     $content.on('input', function () {

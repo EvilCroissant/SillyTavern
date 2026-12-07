@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { getRequestHeaders, substituteParams } from '../../../../script.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { executeSlashCommandsOnChatInput, executeSlashCommandsWithOptions } from '../../../slash-commands.js';
@@ -344,9 +345,11 @@ export class QuickReplySet {
             const prom = dlg.show();
             sel.focus();
             await prom;
+            globalThis.__tavernSprintQuickReplies?.check();
             if (dlg.result == POPUP_RESULT.AFFIRMATIVE) {
                 const qrs = QuickReplySet.list.find(it => it.name == sel.value);
-                qrs.addQuickReply(qr.toJSON());
+                if (globalThis.__tavernSprintQuickReplies) await globalThis.__tavernSprintQuickReplies.withSet(qrs, async () => { qrs.addQuickReply(qr.toJSON()); await qrs.save(); });
+                else qrs.addQuickReply(qr.toJSON());
                 if (!isCopy) {
                     qr.delete();
                 }
@@ -395,6 +398,7 @@ export class QuickReplySet {
             body: JSON.stringify(this),
         });
 
+        globalThis.__tavernSprintQuickReplies?.check();
         if (response.ok) {
             this.unrender();
             const idx = QuickReplySet.list.indexOf(this);
@@ -405,6 +409,7 @@ export class QuickReplySet {
                 warn(`Deleted Quick Reply Set was not found in the list of sets: ${this.name}`);
             }
         } else {
+            if (globalThis.__tavernSprintQuickReplies) throw new Error(`快速回复删除失败 (${response.status})`);
             warn(`Failed to delete Quick Reply Set: ${this.name}`);
         }
     }

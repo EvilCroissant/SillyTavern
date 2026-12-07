@@ -9,7 +9,7 @@ test.describe('World Info Rename Persona Lore', () => {
         const newName = 'STAGE_REPRO_PERSONA_BETA';
 
         const result = await page.evaluate(async ({ oldName, newName }) => {
-            const { createNewWorldInfo, deleteWorldInfo, openWorldInfoEditor, world_names } = await import('./scripts/world-info.js');
+            const { createNewWorldInfo, deleteWorldInfo, openWorldInfoEditor, showWorldEditor, world_names } = await import('./scripts/world-info.js');
             const { Popup, POPUP_RESULT } = await import('./scripts/popup.js');
             const { power_user } = await import('./scripts/power-user.js');
             const { getOrCreatePersonaDescriptor, user_avatar } = await import('./scripts/personas.js');
@@ -44,7 +44,8 @@ test.describe('World Info Rename Persona Lore', () => {
                 const descriptor = getOrCreatePersonaDescriptor();
                 descriptor.lorebook = oldName;
 
-                await openWorldInfoEditor(oldName);
+                openWorldInfoEditor(oldName);
+                await showWorldEditor(oldName);
 
                 Popup.show.input = async () => newName;
                 Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;

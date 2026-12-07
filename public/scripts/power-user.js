@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { Fuse, Handlebars } from '../lib.js';
 
 import {
@@ -2049,55 +2050,59 @@ async function loadContextSettings() {
     });
 
     $('#context_presets').on('change', function () {
-        const name = String($(this).find(':selected').text());
-        const preset = context_presets.find(x => x.name === name);
+        const apply = async (_body, applied) => {
+            const name = String($(this).find(':selected').text());
+            const preset = context_presets.find(x => x.name === name);
 
-        if (!preset) {
-            return;
-        }
-
-        // Migrate story string to add missing fields
-        autoFixStoryString(preset);
-
-        power_user.context.preset = name;
-
-        contextControls.forEach(control => {
-            const presetValue = preset[control.property] ?? control.defaultValue;
-
-            if (presetValue !== undefined) {
-                if (control.isGlobalSetting) {
-                    power_user[control.property] = presetValue;
-                } else {
-                    power_user.context[control.property] = presetValue;
-                }
-
-                const $element = $(`#${control.id}`);
-
-                if (control.isCheckbox) {
-                    $element
-                        .prop('checked', control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property])
-                        .trigger('input');
-                } else {
-                    $element.val(control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property]);
-                    $element.trigger('input');
-                }
+            if (!preset) {
+                return;
             }
-        });
 
-        if (power_user.instruct.bind_to_context) {
+            // Migrate story string to add missing fields
+            autoFixStoryString(preset);
+
+            power_user.context.preset = name;
+
+            contextControls.forEach(control => {
+                const presetValue = preset[control.property] ?? control.defaultValue;
+
+                if (presetValue !== undefined) {
+                    if (control.isGlobalSetting) {
+                        power_user[control.property] = presetValue;
+                    } else {
+                        power_user.context[control.property] = presetValue;
+                    }
+
+                    const $element = $(`#${control.id}`);
+
+                    if (control.isCheckbox) {
+                        $element
+                            .prop('checked', control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property])
+                            .trigger('input');
+                    } else {
+                        $element.val(control.isGlobalSetting ? power_user[control.property] : power_user.context[control.property]);
+                        $element.trigger('input');
+                    }
+                }
+            });
+
+            if (power_user.instruct.bind_to_context) {
             // Select matching instruct preset
-            for (const instruct_preset of instruct_presets) {
+                for (const instruct_preset of instruct_presets) {
                 // If instruct preset matches the context template
-                if (instruct_preset.name === name) {
-                    selectInstructPreset(instruct_preset.name, { isAuto: true });
-                    break;
+                    if (instruct_preset.name === name) {
+                        selectInstructPreset(instruct_preset.name, { isAuto: true });
+                        break;
+                    }
                 }
             }
-        }
 
-        updateBindModelTemplatesState();
+            updateBindModelTemplatesState();
 
-        saveSettingsDebounced();
+            saveSettingsDebounced();
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('context', context_presets.find(x => x.name === String($(this).find(':selected').text())), context_presets, apply) : apply();
     });
 }
 

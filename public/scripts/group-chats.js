@@ -105,6 +105,7 @@ export {
     resetSelectedGroup,
     select_group_chats,
     getGroupChatNames,
+    printGroupCandidates,
 };
 
 let is_group_generating = false; // Group generation flag
@@ -755,7 +756,7 @@ export async function renameGroupMember(oldAvatar, newAvatar, newName) {
 /**
  * Fetches all groups from the server and processes them.
  */
-async function getGroups() {
+async function getGroups({ deferLegacyMembers = false } = {}) {
     const response = await fetch('/api/groups/all', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),
@@ -774,7 +775,7 @@ async function getGroups() {
             if (group.disabled_members == undefined) {
                 group.disabled_members = [];
             }
-            if (group.chat_id == undefined) {
+            if (group.chat_id == undefined && !deferLegacyMembers) {
                 group.chat_id = group.id;
                 group.chats = [group.id];
                 group.members = group.members
@@ -790,6 +791,11 @@ async function getGroups() {
             }
         }
     }
+    return response.ok;
+}
+
+export function hasLegacyGroupMembers() {
+    return groups.some(group => group.chat_id == undefined);
 }
 
 /**

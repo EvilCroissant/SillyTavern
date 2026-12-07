@@ -9,7 +9,7 @@ test.describe('World Info Rename Chat Lore', () => {
         const newName = 'STAGE_REPRO_BETA';
 
         const result = await page.evaluate(async ({ oldName, newName }) => {
-            const { createNewWorldInfo, deleteWorldInfo, openWorldInfoEditor, METADATA_KEY, world_names } = await import('./scripts/world-info.js');
+            const { createNewWorldInfo, deleteWorldInfo, openWorldInfoEditor, showWorldEditor, METADATA_KEY, world_names } = await import('./scripts/world-info.js');
             const { chat_metadata } = await import('./script.js');
             const { Popup, POPUP_RESULT } = await import('./scripts/popup.js');
 
@@ -40,7 +40,8 @@ test.describe('World Info Rename Chat Lore', () => {
 
                 chat_metadata[METADATA_KEY] = oldName;
 
-                await openWorldInfoEditor(oldName);
+                openWorldInfoEditor(oldName);
+                await showWorldEditor(oldName);
 
                 Popup.show.input = async () => newName;
                 Popup.show.confirm = async () => POPUP_RESULT.NEGATIVE;

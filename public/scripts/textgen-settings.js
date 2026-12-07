@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import {
     abortStatusCheck,
     eventSource,
@@ -551,7 +552,7 @@ function calculateLogitBias(settings = null) {
 
 export async function loadTextGenSettings(data, loadedSettings) {
     await loadApiSelectedSamplers();
-    textgenerationwebui_presets = convertPresets(data.textgenerationwebui_presets);
+    textgenerationwebui_presets = data.lazyPresets ? data.textgenerationwebui_presets : convertPresets(data.textgenerationwebui_presets);
     textgenerationwebui_preset_names = data.textgenerationwebui_preset_names ?? [];
     Object.assign(textgenerationwebui_settings, loadedSettings.textgenerationwebui_settings ?? {});
 
@@ -736,6 +737,12 @@ async function getStatusTextgen() {
 
         // Determine instruct mode preset
         const autoSelected = autoSelectInstructPreset(online_status);
+        const tavernSprintModelBarrierCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintModelBarrierCatalog) {
+            tavernSprintModelBarrierCatalog.assertActive();
+            await tavernSprintModelBarrierCatalog.barrier();
+            tavernSprintModelBarrierCatalog.assertActive();
+        }
 
         const supportsTokenization = response.headers.get('x-supports-tokenization') === 'true';
         supportsTokenization ? sessionStorage.setItem(TOKENIZER_SUPPORTED_KEY, 'true') : sessionStorage.removeItem(TOKENIZER_SUPPORTED_KEY);
@@ -951,10 +958,17 @@ export function initTextGenSettings() {
         saveSettingsDebounced();
     });
 
-    $('#settings_preset_textgenerationwebui').on('change', async function () {
-        const presetName = $(this).val();
-        await selectPreset(presetName);
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+    $('#settings_preset_textgenerationwebui').on('change', function () {
+        const apply = async (_body, applied) => {
+            const token = catalog?.token('textgen');
+            const presetName = $(this).val();
+            await selectPreset(presetName);
+            if (catalog && !catalog.isCurrent('textgen', token)) return;
+            applied?.();
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('textgen', textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(String($(this).val()))], textgenerationwebui_presets, apply) : apply();
     });
 
     $('#samplerResetButton').off('click').on('click', function () {

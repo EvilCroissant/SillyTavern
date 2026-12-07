@@ -63,7 +63,7 @@ import {
     setWindowTitle,
     getConfigValue,
 } from './util.js';
-import { UPLOADS_DIRECTORY } from './constants.js';
+import { PUBLIC_DIRECTORIES, UPLOADS_DIRECTORY } from './constants.js';
 
 // Routers
 import { router as usersPublicRouter } from './endpoints/users-public.js';
@@ -73,6 +73,8 @@ import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
+import { extensionCacheHeaders, serveHelperEntry } from './extension-assets.js';
+import { disposeSettingsCatalog } from './endpoints/settings-catalog.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 
@@ -240,7 +242,16 @@ app.get('/login', loginPageMiddleware);
 const webpackMiddleware = getWebpackServeMiddleware();
 app.use(webpackMiddleware);
 app.use(userCssMiddleware);
-app.use(express.static(path.join(serverDirectory, 'public'), {}));
+app.get('/scripts/extensions/third-party/*', async (req, res, next) => {
+    if (!await serveHelperEntry(res, PUBLIC_DIRECTORIES.globalExtensions, req.params[0], 'public')) next();
+});
+const publicDirectory = path.join(serverDirectory, 'public');
+const publicExtensions = path.join(publicDirectory, 'scripts', 'extensions') + path.sep;
+app.use(express.static(publicDirectory, {
+    setHeaders(response, filename) {
+        if (filename.startsWith(publicExtensions)) extensionCacheHeaders(response, 'public');
+    },
+}));
 
 // Public API
 app.use('/api/users', usersPublicRouter);
@@ -323,6 +334,7 @@ async function preSetupTasks() {
             await cleanupPlugins();
         }
         await flushChatBackups();
+        await disposeSettingsCatalog();
         diskCache.dispose();
         setWindowTitle(consoleTitle);
         process.exit();

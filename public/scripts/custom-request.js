@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { getPresetManager } from './preset-manager.js';
 import { extractJsonFromData, extractMessageFromData, getGenerateUrl, getRequestHeaders, name1, name2 } from '../script.js';
 import { getTextGenServer, createTextGenGenerationData, setting_names, textgenerationwebui_settings } from './textgen-settings.js';
@@ -196,6 +197,17 @@ export class TextCompletionService {
     * @param {InstructSettings|string} instructPreset Either the name of an instruct preset or the instruct preset object itself.
     * @param {Partial<InstructSettings>} instructSettings Optional instruct settings
     */
+    static async constructPromptAsync(prompt, instructPreset, instructSettings) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        if (typeof instructPreset === 'string') {
+            const manager = getPresetManager('instruct');
+            instructPreset = await manager?.getCompletionPresetByNameAsync(instructPreset);
+            catalog?.assertActive();
+        }
+        return this.constructPrompt(prompt, instructPreset, instructSettings);
+    }
+
     static constructPrompt(prompt, instructPreset, instructSettings) {
         // InstructPreset may either be a name or itself a preset
         if (typeof instructPreset === 'string') {
@@ -282,6 +294,8 @@ export class TextCompletionService {
      * @throws {Error}
      */
     static async processRequest(requestData, options = {}, extractData = true, signal = null) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
         const { presetName, instructName } = options;
 
         // remove any undefined params in given request data
@@ -294,7 +308,8 @@ export class TextCompletionService {
         if (Array.isArray(prompt)) {
             if (instructName) {
                 const instructPresetManager = getPresetManager('instruct');
-                instructPreset = instructPresetManager?.getCompletionPresetByName(instructName);
+                instructPreset = await instructPresetManager?.getCompletionPresetByNameAsync(instructName);
+                catalog?.assertActive();
                 if (instructPreset) {
                     requestData.prompt = this.constructPrompt(prompt, instructPreset, options.instructSettings);
                     const stoppingStrings = getInstructStoppingSequences({ customInstruct: instructPreset, useStopStrings: false });
@@ -315,7 +330,8 @@ export class TextCompletionService {
         if (presetName) {
             const presetManager = getPresetManager(this.TYPE);
             if (presetManager) {
-                const preset = presetManager.getCompletionPresetByName(presetName);
+                const preset = await presetManager.getCompletionPresetByNameAsync(presetName);
+                catalog?.assertActive();
                 if (preset) {
                     // Convert preset to payload and merge with custom data
                     requestData = this.presetToGeneratePayload(preset, {}, requestData);
@@ -327,7 +343,9 @@ export class TextCompletionService {
             }
         }
 
+        catalog?.assertActive();
         const response = await this.sendRequest(requestData, extractData, signal);
+        catalog?.assertActive();
 
         // Remove stopping strings from the end
         if (!requestData.stream && extractData) {
@@ -544,6 +562,8 @@ export class ChatCompletionService {
      * @throws {Error}
      */
     static async processRequest(requestData, options, extractData = true, signal = null) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
         const { presetName, customConnection } = options;
         requestData = this.createRequestData(requestData);
 
@@ -551,7 +571,8 @@ export class ChatCompletionService {
         if (presetName || customConnection) {
             const presetManager = getPresetManager(this.TYPE);
             if (presetManager) {
-                const preset = (presetName ? presetManager.getCompletionPresetByName(presetName) : {}) ?? (customConnection ? {} : undefined);
+                const preset = (presetName ? await presetManager.getCompletionPresetByNameAsync(presetName) : {}) ?? (customConnection ? {} : undefined);
+                catalog?.assertActive();
                 if (preset) {
                     // Convert preset to payload and merge with custom parameters
                     requestData = await this.presetToGeneratePayload(preset, {}, requestData, customConnection);
@@ -564,7 +585,10 @@ export class ChatCompletionService {
             }
         }
 
-        return await this.sendRequest(requestData, extractData, signal);
+        catalog?.assertActive();
+        const response = await this.sendRequest(requestData, extractData, signal);
+        catalog?.assertActive();
+        return response;
     }
 
     /**

@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import {
     showdown,
     moment,
@@ -57,6 +58,8 @@ import {
     selected_group,
     saveGroupChat,
     getGroups,
+    hasLegacyGroupMembers,
+    printGroupCandidates,
     generateGroupWrapper,
     is_group_generating,
     resetSelectedGroup,
@@ -764,7 +767,8 @@ async function firstLoadInit() {
     initTags();
     initBookmarks();
     await getUserAvatars(true, user_avatar);
-    await getCharacters();
+    const completeCharacterCatalog = await bootstrapCharacterCatalog();
+    if (!completeCharacterCatalog) await getCharacters();
     await getBackgrounds();
     await initTokenizers();
     initBackgrounds();
@@ -774,7 +778,7 @@ async function firstLoadInit() {
     initMacroAutoComplete();
     initWorldInfo();
     initHorde();
-    initRossMods();
+    const restoreChat = initRossMods()?.catch(console.error);
     initStats();
     initCfg();
     initLogprobs();
@@ -791,11 +795,23 @@ async function firstLoadInit() {
     initAccessibility();
     initSwipePicker();
     addDebugFunctions();
-    doDailyExtensionUpdatesCheck();
+    if (completeCharacterCatalog) {
+        try {
+            await restoreChat;
+            await initLoaderHandle.hide();
+            await fixViewport();
+            await completeCharacterCatalog();
+        } finally {
+            document.querySelector('#right-nav-panel').inert = false;
+        }
+    }
     await eventSource.emit(event_types.APP_INITIALIZED);
-    await initLoaderHandle.hide();
-    await fixViewport();
+    if (!completeCharacterCatalog) {
+        await initLoaderHandle.hide();
+        await fixViewport();
+    }
     await eventSource.emit(event_types.APP_READY);
+    doDailyExtensionUpdatesCheck();
 }
 
 async function fixViewport() {
@@ -1308,27 +1324,91 @@ export function getCharacterSource(chId = this_chid) {
     return '';
 }
 
-export async function getCharacters() {
-    const response = await fetch('/api/characters/all', {
+function fetchCharacterList(body = {}, signal) {
+    return fetch('/api/characters/all', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify(body),
+        signal,
     });
+}
+
+function prepareListedCharacter(character) {
+    character.name = DOMPurify.sanitize(character.name);
+    character.chat = String(character.chat || `${character.name} - ${humanizedDateTime()}`);
+    return character;
+}
+
+let characterCatalogRefresh = 0;
+
+async function bootstrapCharacterCatalog() {
+    if (!settingsData?.characterCatalogStartup || !power_user.auto_load_chat || !(active_character || active_group)) return null;
+    const controller = new AbortController();
+    const close = (event) => {
+        if (!event.persisted) controller.abort();
+    };
+    const restoreGroup = active_group && !active_character;
+    addEventListener('pagehide', close);
+    let priorityAvatars;
+    try {
+        let avatars = [active_character];
+        if (restoreGroup) {
+            if (!await getGroups({ deferLegacyMembers: true }) || hasLegacyGroupMembers()) return null;
+            avatars = groups.find(group => group.id === String(active_group))?.members ?? [];
+        }
+        if (!avatars.length) return null;
+        const response = await fetchCharacterList({ priorityAvatars: avatars }, controller.signal);
+        if (!response.ok) return null;
+        const priority = await response.json();
+        const found = new Set(priority.map(character => character.avatar));
+        if (!avatars.every(avatar => found.has(avatar))) return null;
+        for (const character of priority) characters.push(prepareListedCharacter(character));
+        priorityAvatars = [...found];
+    } catch (error) {
+        if (!controller.signal.aborted) console.warn('Could not restore the startup character catalog:', error);
+        return null;
+    } finally {
+        if (!priorityAvatars) removeEventListener('pagehide', close);
+    }
+
+    const drawer = document.querySelector('#right-nav-panel');
+    drawer.inert = true;
+    const refresh = characterCatalogRefresh;
+    const pending = fetchCharacterList({ excludeAvatars: priorityAvatars }, controller.signal).then(async response => {
+        if (!response.ok) throw new Error(`Character catalog request failed (${response.status})`);
+        return response.json();
+    });
+    pending.catch(() => {});
+    return async () => {
+        try {
+            const catalog = await pending;
+            controller.signal.throwIfAborted();
+            if (refresh !== characterCatalogRefresh) return;
+            const known = new Set(characters.map(character => character.avatar));
+            for (const character of catalog) {
+                if (!known.has(character.avatar)) characters.push(prepareListedCharacter(character));
+            }
+            if (!restoreGroup) await getGroups();
+            await printCharacters(true);
+            if (selected_group) printGroupCandidates();
+        } catch (error) {
+            if (controller.signal.aborted || refresh !== characterCatalogRefresh) return;
+            console.warn('Retrying the complete character catalog:', error);
+            await getCharacters();
+        } finally {
+            removeEventListener('pagehide', close);
+        }
+    };
+}
+
+export async function getCharacters() {
+    const response = await fetchCharacterList();
     if (response.ok) {
         const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
-        characters.splice(0, characters.length);
         const getData = await response.json();
-        for (let i = 0; i < getData.length; i++) {
-            characters[i] = getData[i];
-            characters[i].name = DOMPurify.sanitize(characters[i].name);
-
-            // For dropped-in cards
-            if (!characters[i].chat) {
-                characters[i].chat = `${characters[i].name} - ${humanizedDateTime()}`;
-            }
-
-            characters[i].chat = String(characters[i].chat);
-        }
+        characterCatalogRefresh++;
+        characters.length = 0;
+        for (const character of getData) characters.push(prepareListedCharacter(character));
 
         if (previousAvatar) {
             const newCharacterId = characters.findIndex(x => x.avatar === previousAvatar);
@@ -1466,58 +1546,92 @@ export async function replaceCurrentChat() {
     }
 }
 
-export async function showMoreMessages(messagesToLoad = null) {
-    const currentRenderId = chatRenderId;
+/** @type {{ renderId: number, render: Promise<boolean> } | null} */
+let pendingHistoryRender = null;
+
+function getHistoryRenderBoundary() {
     const chatContainer = chatElement[0];
     const firstDisplayedMessage = chatContainer
         ? Array.from(chatContainer.children).find(element => element.classList.contains('mes'))
         : null;
-    let messageId = Number(firstDisplayedMessage?.getAttribute('mesid'));
-    let count = messagesToLoad || power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
+    const messageId = Number(firstDisplayedMessage?.getAttribute('mesid'));
 
     // If there are no messages displayed, or the message somehow has no mesid, we default to one higher than last message id,
     // so the first "new" message being shown will be the last available message
-    if (isNaN(messageId)) {
-        messageId = getLastMessageId() + 1;
+    return isNaN(messageId) ? getLastMessageId() + 1 : messageId;
+}
+
+export async function showMoreMessages(messagesToLoad = null) {
+    const currentRenderId = chatRenderId;
+    const count = messagesToLoad || power_user.chat_truncation || Number.MAX_SAFE_INTEGER;
+    const firstId = clamp(getHistoryRenderBoundary() - count, 0, Infinity);
+
+    // Requests made against the same visible history may ask for overlapping ranges.
+    // Wait for the current insertion before deciding which messages are still missing.
+    while (pendingHistoryRender?.renderId === currentRenderId) {
+        await pendingHistoryRender.render;
+        if (currentRenderId !== chatRenderId) return;
     }
 
-    console.debug('Inserting messages before', messageId, 'count', count, 'chat length', chat.length);
+    const messageId = getHistoryRenderBoundary();
+    if (firstId >= messageId) return;
+
+    const render = Promise.resolve().then(() => prependHistoryMessages(firstId, messageId, currentRenderId));
+    const pending = { renderId: currentRenderId, render };
+    pendingHistoryRender = pending;
+    let inserted;
+    try {
+        inserted = await render;
+    } finally {
+        if (pendingHistoryRender === pending) pendingHistoryRender = null;
+    }
+
+    // Extensions can request more history from this event.
+    if (inserted && currentRenderId === chatRenderId) {
+        await eventSource.emit(event_types.MORE_MESSAGES_LOADED);
+    }
+}
+
+/**
+ * @param {number} firstId First message to prepend
+ * @param {number} messageId First currently displayed message
+ * @param {number} renderId Chat render that owns this insertion
+ */
+async function prependHistoryMessages(firstId, messageId, renderId) {
+    if (renderId !== chatRenderId) return false;
+    console.debug('Inserting messages before', messageId, 'starting at', firstId, 'chat length', chat.length);
+    const chatContainer = chatElement[0];
     const prevHeight = chatContainer?.scrollHeight ?? 0;
     const showMoreButton = document.getElementById('show_more_messages');
     const isButtonInView = isElementInViewport(showMoreButton);
 
-    const firstId = clamp(messageId - count, 0, Infinity);
     const messageDepths = getMessageDepths(chat);
-    const firstMessageId = firstId;
     const fragment = document.createDocumentFragment();
     let batchStart = firstId;
 
     while (batchStart < messageId) {
         const batchEnd = Math.min(messageId, batchStart + CHAT_RENDER_BATCH_SIZE);
-        const batch = [];
-
-        for (let currentId = batchStart; currentId < batchEnd; currentId++) {
-            const messageElement = updateMessageElement(chat[currentId], {
-                messageId: currentId,
-                messageDepth: messageDepths[currentId],
+        const deadline = performance.now() + CHAT_RENDER_BATCH_BUDGET_MS;
+        do {
+            const messageElement = updateMessageElement(chat[batchStart], {
+                messageId: batchStart,
+                messageDepth: messageDepths[batchStart],
                 deferCodeHighlighting: true,
             });
-            batch.push(messageElement[0]);
-        }
-
-        fragment.append(...batch);
-        batchStart = batchEnd;
+            fragment.append(messageElement[0]);
+            batchStart++;
+        } while (batchStart < batchEnd && performance.now() < deadline);
 
         if (batchStart < messageId) {
             await delay(0);
-            if (currentRenderId !== chatRenderId) {
-                return;
+            if (renderId !== chatRenderId) {
+                return false;
             }
         }
     }
 
-    if (currentRenderId !== chatRenderId) {
-        return;
+    if (renderId !== chatRenderId) {
+        return false;
     }
 
     if (showMoreButton) {
@@ -1528,7 +1642,7 @@ export async function showMoreMessages(messagesToLoad = null) {
 
     refreshSwipeButtons();
 
-    if (firstMessageId === 0) {
+    if (firstId === 0) {
         showMoreButton?.remove();
     }
 
@@ -1538,10 +1652,11 @@ export async function showMoreMessages(messagesToLoad = null) {
     }
 
     applyStylePins();
-    await eventSource.emit(event_types.MORE_MESSAGES_LOADED);
+    return true;
 }
 
 const CHAT_RENDER_BATCH_SIZE = 8;
+const CHAT_RENDER_BATCH_BUDGET_MS = 8;
 
 export async function printMessages() {
     let startIndex = 0;
@@ -1604,22 +1719,19 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
                 return false;
             }
 
-            const batch = [];
-
-            while (batchStart + batch.length < messages.length && batch.length < CHAT_RENDER_BATCH_SIZE) {
-                const offset = batch.length;
-                const i = startIndex + batchStart + offset;
-                const messageElement = updateMessageElement(messages[batchStart + offset], {
+            const batchEnd = Math.min(messages.length, batchStart + CHAT_RENDER_BATCH_SIZE);
+            const deadline = performance.now() + CHAT_RENDER_BATCH_BUDGET_MS;
+            do {
+                const i = startIndex + batchStart;
+                const messageElement = updateMessageElement(messages[batchStart], {
                     messageId: i,
                     messageDepth: messageDepths?.[i],
                     deferCodeHighlighting: true,
                 });
-                batch.push(messageElement[0]);
-            }
-
-            batchStart += batch.length;
-            lastMessageElement = batch.at(-1);
-            fragment.append(...batch);
+                lastMessageElement = messageElement[0];
+                fragment.append(lastMessageElement);
+                batchStart++;
+            } while (batchStart < batchEnd && performance.now() < deadline);
 
             if (batchStart < messages.length) {
                 await delay(0);
@@ -4656,6 +4768,13 @@ export async function Generate(type, options = {}, dryRun = false) {
         // generation while it is waiting for a preset or another operation.
         if (!(abortController && options.signal)) {
             abortController = new AbortController();
+        }
+
+        const presetCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (presetCatalog) {
+            await presetCatalog.barrier();
+            presetCatalog.assertActive();
+            if (!dryRun && abortController.signal.aborted) return;
         }
 
         const { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage } = options;
@@ -8347,12 +8466,15 @@ function reloadLoop() {
 //MARK: getSettings()
 ///////////////////////////////////////////
 export async function getSettings(initLoaderHandle = null) {
-    const response = await fetch('/api/settings/get', {
+    const bridge = globalThis.__baibaokuEarlyBridge;
+    const supportsLazyCatalogs = !(bridge?.installed && bridge.settingsAccelerationEnabled);
+    const requestSettings = (supportsLazyPresets) => fetch('/api/settings/get', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify({ supportsLazyPresets, supportsLazyQuickReplies: supportsLazyCatalogs }),
         cache: 'no-cache',
     });
+    const response = await requestSettings(supportsLazyCatalogs);
 
     if (!response.ok) {
         reloadLoop();
@@ -8360,7 +8482,23 @@ export async function getSettings(initLoaderHandle = null) {
         throw new Error('Error getting settings');
     }
 
-    const data = await response.json();
+    let data = await response.json();
+    if (data.lazyPresets) {
+        try {
+            const { activatePresetCatalog } = await import('./scripts/preset-catalog.js');
+            window.addEventListener('pagehide', (event) => {
+                if (!event.persisted) globalThis.__tavernSprintPresetCatalog?.dispose();
+            });
+            await activatePresetCatalog(data, { getHeaders: getRequestHeaders });
+        } catch (error) {
+            if (error.name === 'AbortError') throw error;
+            console.error('Could not load the preset catalog:', error);
+            delete globalThis.__tavernSprintPresetCatalog;
+            const fullResponse = await requestSettings(false);
+            if (!fullResponse.ok) throw new Error('Error getting full settings');
+            data = await fullResponse.json();
+        }
+    }
     settingsData = data;
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);
@@ -8402,6 +8540,12 @@ export async function getSettings(initLoaderHandle = null) {
 
         // Load power user settings
         await loadPowerUserSettings(settings, data);
+        const tavernSprintEffectiveCurrentPinCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintEffectiveCurrentPinCatalog) {
+            tavernSprintEffectiveCurrentPinCatalog.assertActive();
+            await tavernSprintEffectiveCurrentPinCatalog.pinCurrent(getPresetManager);
+            tavernSprintEffectiveCurrentPinCatalog.assertActive();
+        }
 
         // Apply theme toggles from power user settings
         applyPowerUserSettings();

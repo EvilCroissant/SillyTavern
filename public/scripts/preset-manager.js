@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { Fuse, lodash } from '../lib.js';
 
 import {
@@ -71,6 +72,7 @@ function autoSelectPreset() {
 
     if (preset !== undefined && preset !== null) {
         console.log(`Preset found for API: ${main_api}, name: ${name}`);
+        if (globalThis.__tavernSprintPresetCatalog) return presetManager.selectPreset(preset);
         presetManager.selectPreset(preset);
     }
 }
@@ -418,6 +420,12 @@ class PresetManager {
         });
         option.prop('selected', true);
         $(this.select).val(value).trigger('change');
+        const tavernSprintManagerWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintManagerWaitCatalog) {
+            tavernSprintManagerWaitCatalog.assertActive();
+            await tavernSprintManagerWaitCatalog.wait(this.apiId);
+            tavernSprintManagerWaitCatalog.assertActive();
+        }
         if (this.apiId === 'openai') {
             await getPresetApplicationPromise();
         }
@@ -429,6 +437,12 @@ class PresetManager {
      * @param {boolean} [options.skipUpdate=false] If true, skips updating the preset list after saving.
      */
     async updatePreset(option = { skipUpdate: false }) {
+        const tavernSprintUpdateWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintUpdateWaitCatalog) {
+            tavernSprintUpdateWaitCatalog.assertActive();
+            await tavernSprintUpdateWaitCatalog.wait(this.apiId);
+            tavernSprintUpdateWaitCatalog.assertActive();
+        }
         const selected = $(this.select).find('option:selected');
         console.log(selected);
 
@@ -448,6 +462,12 @@ class PresetManager {
      * Saves the currently selected preset with a new name.
      */
     async savePresetAs() {
+        const tavernSprintSaveAsWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintSaveAsWaitCatalog) {
+            tavernSprintSaveAsWaitCatalog.assertActive();
+            await tavernSprintSaveAsWaitCatalog.wait(this.apiId);
+            tavernSprintSaveAsWaitCatalog.assertActive();
+        }
         const inputValue = this.getSelectedPresetName();
         const popupText = !this.isAdvancedFormatting() ? '<h4>' + t`Hint: Use a character/group name to bind preset to a specific chat.` + '</h4>' : '';
         const headerText = !this.isAdvancedFormatting() ? t`Preset name:` : t`Template name:`;
@@ -471,6 +491,8 @@ class PresetManager {
      * @param {boolean} [options.skipUpdate=false] If true, skips updating the preset list after saving.
      */
     async savePreset(name, settings, { skipUpdate = false } = {}) {
+        const tavernSprintCatalog = globalThis.__tavernSprintPresetCatalog;
+        tavernSprintCatalog?.assertActive();
         if (this.apiId === 'instruct' && settings) {
             await checkForSystemPromptInInstructTemplate(name, settings);
         }
@@ -481,6 +503,7 @@ class PresetManager {
 
         const preset = settings ?? this.getPresetSettings(name);
 
+        tavernSprintCatalog?.assertActive();
         const response = await fetch('/api/presets/save', {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -494,7 +517,9 @@ class PresetManager {
         }
 
         const data = await response.json();
+        tavernSprintCatalog?.assertActive();
         name = data.name;
+        globalThis.__tavernSprintPresetCatalog?.recordSaved({ apiId: this.apiId, name, preset });
 
         if (skipUpdate) {
             console.debug(`Preset ${name} saved, but not updating the list`);
@@ -608,6 +633,7 @@ class PresetManager {
      */
     updateList(name, preset) {
         const { presets, preset_names } = this.getPresetList();
+        globalThis.__tavernSprintPresetCatalog?.track(preset, presets, this.apiId, name);
         const presetExists = this.isKeyedApi() ? preset_names.includes(name) : Object.keys(preset_names).includes(name);
 
         if (presetExists) {
@@ -754,6 +780,14 @@ class PresetManager {
      * @param {string} name Name of the preset to retrieve
      * @returns {any} Preset object if found, otherwise undefined
      */
+    async getCompletionPresetByNameAsync(name) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        const preset = catalog ? await catalog.byName(this, name) : this.getCompletionPresetByName(name);
+        catalog?.assertActive();
+        return preset;
+    }
+
     getCompletionPresetByName(name) {
         // Retrieve a completion preset by name. Return undefined if not found.
         let { presets, preset_names } = this.getPresetList();
@@ -774,6 +808,9 @@ class PresetManager {
             console.error(`Preset ${name} not found`);
         }
 
+        if (globalThis.__tavernSprintPresetCatalog?.isDeclaration(preset)) {
+            throw new Error('This preset is unloaded; use getCompletionPresetByNameAsync in on-demand mode.');
+        }
         // if the preset isn't found, returns undefined
         return preset;
     }
@@ -783,6 +820,12 @@ class PresetManager {
      * @param {string} [name] Name of the preset to delete.
      */
     async deletePreset(name) {
+        const tavernSprintDeleteWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintDeleteWaitCatalog) {
+            tavernSprintDeleteWaitCatalog.assertActive();
+            await tavernSprintDeleteWaitCatalog.wait(this.apiId);
+            tavernSprintDeleteWaitCatalog.assertActive();
+        }
         const { preset_names, presets } = this.getPresetList();
         const value = name ? (this.isKeyedApi() ? this.findPreset(name) : name) : this.getSelectedPreset();
         const nameToDelete = name || this.getSelectedPresetName();
@@ -850,6 +893,17 @@ class PresetManager {
      * @param {string} options.path Path to the preset extension field, e.g. 'myextension.data'. If empty, reads the entire extensions object.
      * @return {any} The value of the preset extension field, or null if not found.
      */
+    async readPresetExtensionFieldAsync({ name, path }) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        if (!catalog || !name || name === this.getSelectedPresetName()) return this.readPresetExtensionField({ name, path });
+        const preset = await this.getCompletionPresetByNameAsync(name);
+        catalog?.assertActive();
+        if (!preset) return null;
+        const extensions = ensurePlainObject(preset.extensions || {});
+        return path ? lodash.get(extensions, path, null) : extensions;
+    }
+
     readPresetExtensionField({ name, path }) {
         const { settings } = this.getPresetList();
         const selectedName = this.getSelectedPresetName();
@@ -880,7 +934,16 @@ class PresetManager {
      * @param {any} options.value Value to write to the preset extension field.
      * @return {Promise<void>} Resolves when the preset is saved.
      */
-    async writePresetExtensionField({ name, path, value }) {
+    async writePresetExtensionField(options) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        if (!catalog) return this.writeCatalogPresetExtensionField(options);
+        const name = options.name || this.getSelectedPresetName();
+        return catalog.edit(this, name, () => this.writeCatalogPresetExtensionField(options));
+    }
+
+    async writeCatalogPresetExtensionField({ name, path, value }) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
         const { settings } = this.getPresetList();
         const selectedName = this.getSelectedPresetName();
         const presetName = name || selectedName;
@@ -893,8 +956,10 @@ class PresetManager {
             await saveSettings();
         }
 
+        catalog?.assertActive();
         // Also update the preset by name
-        const preset = this.getCompletionPresetByName(presetName);
+        const preset = await this.getCompletionPresetByNameAsync(presetName);
+        catalog?.assertActive();
         if (!preset) {
             return;
         }
@@ -1083,6 +1148,12 @@ export async function initPresetManager() {
     });
 
     $(document).on('click', '[data-preset-manager-export]', async function () {
+        const tavernSprintExportCurrentWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintExportCurrentWaitCatalog) {
+            tavernSprintExportCurrentWaitCatalog.assertActive();
+            await tavernSprintExportCurrentWaitCatalog.barrier();
+            tavernSprintExportCurrentWaitCatalog.assertActive();
+        }
         const apiId = $(this).data('preset-manager-export');
         const presetManager = getPresetManager(apiId);
 

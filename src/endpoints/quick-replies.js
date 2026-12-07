@@ -4,8 +4,17 @@ import path from 'node:path';
 import express from 'express';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import { readAndParseFromDirectory } from './settings.js';
 
 export const router = express.Router();
+
+router.post('/list', async (request, response, next) => {
+    try {
+        return response.send(await readAndParseFromDirectory(request.user.directories.quickreplies));
+    } catch (error) {
+        return next(error);
+    }
+});
 
 router.post('/save', (request, response) => {
     if (!request.body || !request.body.name) {

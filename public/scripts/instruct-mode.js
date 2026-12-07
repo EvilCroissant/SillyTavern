@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 
 import { extension_prompt_types, name1, name2, online_status, saveSettingsDebounced, substituteParams } from '../script.js';
@@ -824,40 +825,44 @@ jQuery(() => {
     });
 
     $('#instruct_presets').on('change', function () {
-        const name = String($(this).find(':selected').val());
-        const preset = instruct_presets.find(x => x.name === name);
+        const apply = async (_body, applied) => {
+            const name = String($(this).find(':selected').val());
+            const preset = instruct_presets.find(x => x.name === name);
 
-        if (!preset) {
-            return;
-        }
-
-        migrateInstructModeSettings(preset);
-
-        power_user.instruct.preset = String(name);
-        controls.forEach(control => {
-            if (preset[control.property] !== undefined) {
-                power_user.instruct[control.property] = preset[control.property];
-                const $element = $(`#${control.id}`);
-
-                if (control.isCheckbox) {
-                    $element.prop('checked', power_user.instruct[control.property]).trigger('input');
-                } else if ($element.is('select')) {
-                    const value = power_user.instruct[control.property];
-                    $element.val(value);
-                    $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
-                } else {
-                    $element.val(power_user.instruct[control.property]);
-                    $element.trigger('input');
-                }
+            if (!preset) {
+                return;
             }
-        });
 
-        if (power_user.instruct.bind_to_context) {
+            migrateInstructModeSettings(preset);
+
+            power_user.instruct.preset = String(name);
+            controls.forEach(control => {
+                if (preset[control.property] !== undefined) {
+                    power_user.instruct[control.property] = preset[control.property];
+                    const $element = $(`#${control.id}`);
+
+                    if (control.isCheckbox) {
+                        $element.prop('checked', power_user.instruct[control.property]).trigger('input');
+                    } else if ($element.is('select')) {
+                        const value = power_user.instruct[control.property];
+                        $element.val(value);
+                        $element.filter(`[value="${value}"]`).prop('checked', true).trigger('input');
+                    } else {
+                        $element.val(power_user.instruct[control.property]);
+                        $element.trigger('input');
+                    }
+                }
+            });
+
+            if (power_user.instruct.bind_to_context) {
             // Select matching context template
-            selectMatchingContextTemplate(name);
-        }
+                selectMatchingContextTemplate(name);
+            }
 
-        updateBindModelTemplatesState();
+            updateBindModelTemplatesState();
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('instruct', instruct_presets.find(x => x.name === String($(this).find(':selected').val())), instruct_presets, apply) : apply();
     });
 
     if (!CSS.supports('field-sizing', 'content')) {

@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import {
     moment,
 } from '../lib.js';
@@ -888,23 +889,27 @@ function loadReasoningSettings() {
     });
     $('#chat').attr('data-show-hidden-reasoning', power_user.reasoning.show_hidden ? 'true' : null);
 
-    UI.$select.on('change', async function () {
-        const name = String($(this).val());
-        const template = reasoning_templates.find(p => p.name === name);
-        if (!template) {
-            return;
-        }
+    UI.$select.on('change', function () {
+        const apply = async (_body, applied) => {
+            const name = String($(this).val());
+            const template = reasoning_templates.find(p => p.name === name);
+            if (!template) {
+                return;
+            }
 
-        UI.$prefix.val(template.prefix);
-        UI.$suffix.val(template.suffix);
-        UI.$separator.val(template.separator);
+            UI.$prefix.val(template.prefix);
+            UI.$suffix.val(template.suffix);
+            UI.$separator.val(template.separator);
 
-        power_user.reasoning.name = name;
-        power_user.reasoning.prefix = template.prefix;
-        power_user.reasoning.suffix = template.suffix;
-        power_user.reasoning.separator = template.separator;
+            power_user.reasoning.name = name;
+            power_user.reasoning.prefix = template.prefix;
+            power_user.reasoning.suffix = template.suffix;
+            power_user.reasoning.separator = template.separator;
 
-        saveSettingsDebounced();
+            saveSettingsDebounced();
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('reasoning', reasoning_templates.find(x => x.name === String($(this).val())), reasoning_templates, apply) : apply();
     });
 }
 
@@ -1478,9 +1483,20 @@ export function removeReasoningFromString(str) {
  * @returns {ReasoningTemplate} the reasoning template object
  * @throws {Error}
  */
+export async function getReasoningTemplateByNameAsync(name) {
+    const catalog = globalThis.__tavernSprintPresetCatalog;
+    catalog?.assertActive();
+    const value = reasoning_templates.find(p => p.name === name);
+    if (!value) throw new Error(`Unknown reasoning template name: "${name}"`);
+    const preset = catalog ? await catalog.read(value, reasoning_templates) : value;
+    catalog?.assertActive();
+    return preset;
+}
+
 export function getReasoningTemplateByName(name) {
     const template = reasoning_templates.find(p => p.name === name);
     if (!template) throw new Error(`Unknown reasoning template name: "${name}"`);
+    if (globalThis.__tavernSprintPresetCatalog?.isDeclaration(template)) throw new Error('Use getReasoningTemplateByNameAsync for unloaded templates.');
     return template;
 }
 
@@ -1700,7 +1716,11 @@ export async function loadReasoningTemplates(data) {
 
     // No template name, need to migrate
     if (power_user.reasoning.name === undefined) {
-        const defaultTemplate = reasoning_templates.find(p => p.name === DEFAULT_REASONING_TEMPLATE);
+        const declaration = reasoning_templates.find(p => p.name === DEFAULT_REASONING_TEMPLATE);
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        const defaultTemplate = catalog ? await catalog.read(declaration, reasoning_templates) : declaration;
+        catalog?.assertActive();
         if (defaultTemplate) {
             // If the reasoning settings were modified - migrate them to a custom template
             if (power_user.reasoning.prefix !== defaultTemplate.prefix || power_user.reasoning.suffix !== defaultTemplate.suffix || power_user.reasoning.separator !== defaultTemplate.separator) {

@@ -19,6 +19,8 @@ process.env.SILLYTAVERN_PERFORMANCE_REQUESTCOMPRESSION_ENABLED = 'true';
 process.env.SILLYTAVERN_PERFORMANCE_REQUESTCOMPRESSION_MINPAYLOADSIZE = '1kb';
 process.env.SILLYTAVERN_PERFORMANCE_REQUESTCOMPRESSION_MAXPAYLOADSIZE = '2mb';
 process.env.SILLYTAVERN_PERFORMANCE_REQUESTCOMPRESSION_TIMEOUT = '1500';
+process.env.SILLYTAVERN_PERFORMANCE_LAZYLOADPRESETS = 'true';
+process.env.SILLYTAVERN_PERFORMANCE_LAZYLOADQUICKREPLIES = 'true';
 
 const { setConfigFilePath } = await import('../src/util.js');
 setConfigFilePath(configPath);
@@ -27,6 +29,7 @@ setConfigFilePath(configPath);
 let server;
 let baseUrl;
 let directories;
+let disposeSettingsCatalog;
 
 function makeDirectories(root) {
     const names = [
@@ -58,6 +61,7 @@ function writeJson(directory, name, value) {
 }
 
 beforeAll(async () => {
+    globalThis.DATA_ROOT = tempDirectory;
     directories = makeDirectories(path.join(tempDirectory, 'user'));
     fs.writeFileSync(path.join(directories.root, 'settings.json'), '{"theme":"dark"}');
 
@@ -84,6 +88,8 @@ beforeAll(async () => {
 
     const { default: express } = await import('express');
     const { router } = await import('../src/endpoints/settings.js');
+    ({ disposeSettingsCatalog } = await import('../src/endpoints/settings-catalog.js'));
+    const { router: quickReplies } = await import('../src/endpoints/quick-replies.js');
     const app = express();
     app.use(express.json());
     app.use((request, _response, next) => {
@@ -94,6 +100,7 @@ beforeAll(async () => {
         next();
     });
     app.use(router);
+    app.use('/quick-replies', quickReplies);
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -101,6 +108,8 @@ beforeAll(async () => {
 
 afterAll(async () => {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await disposeSettingsCatalog();
+    delete globalThis.DATA_ROOT;
     fs.rmSync(tempDirectory, { recursive: true, force: true });
 });
 
@@ -110,6 +119,50 @@ async function getSettings() {
 }
 
 describe('POST /get', () => {
+    test('serves opt-in catalogs through the native settings router', async () => {
+        const post = (route, body) => fetch(baseUrl + route, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const response = await post('/get', { supportsLazyPresets: true, supportsLazyQuickReplies: true });
+        const settings = await response.json();
+        expect(settings).toEqual(expect.objectContaining({ lazyPresets: true, lazyQuickReplies: true }));
+        expect(settings).not.toHaveProperty('novelai_settings');
+        expect(settings).not.toHaveProperty('quickReplyPresets');
+
+        const queryRoute = '/catalog/novelai/query';
+        let query = await post(queryRoute, {});
+        for (let attempt = 0; query.status === 202 && attempt < 40; attempt++) {
+            const status = await fetch(baseUrl + '/catalog/novelai/status');
+            expect(status.status).toBe(200);
+            expect((await status.json()).state).toMatch(/^(building|ready)$/);
+            query = await post(queryRoute, {});
+        }
+        expect(query.status).toBe(200);
+        expect(query.headers.get('Cache-Control')).toBe('private, no-store');
+        const { items, failed } = await query.json();
+        expect(items.map(({ name }) => name)).toEqual(['Alpha', 'zeta']);
+        expect(items[0]).not.toHaveProperty('body');
+        expect(failed.map(({ id }) => id)).toEqual(['invalid.json']);
+
+        const { id, revision } = items[0];
+        const entity = await post('/catalog/novelai/get', { id, revision });
+        expect(await entity.json()).toEqual({ id, revision, body: '{"name":"alpha"}' });
+    });
+
+    test('reads quick replies without needing the main settings file', async () => {
+        const file = path.join(directories.root, 'settings.json');
+        const backup = file + '.tmp';
+        fs.renameSync(file, backup);
+        try {
+            const response = await fetch(`${baseUrl}/quick-replies/list`, { method: 'POST' });
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual([{ id: 'quick' }]);
+        } finally {
+            fs.renameSync(backup, file);
+        }
+    });
     test('preserves the complete settings payload and ordering', async () => {
         const { response, body } = await getSettings();
 

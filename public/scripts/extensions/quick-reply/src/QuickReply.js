@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { hljs, morphdom } from '../../../../lib.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from '../../../popup.js';
 import { setSlashCommandAutoComplete } from '../../../slash-commands.js';
@@ -93,7 +94,7 @@ export class QuickReply {
     }
     updateRender() {
         if (!this.dom) return;
-        this.dom.title = this.title || this.message;
+        this.dom.title = globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(this) : this.title || this.message;
         if (this.icon) {
             this.domIcon.classList.remove('qr--hidden');
             if (this.showLabel) this.domLabel.classList.remove('qr--hidden');
@@ -115,14 +116,22 @@ export class QuickReply {
                 if (this.hasContext) {
                     root.classList.add('qr--hasCtx');
                 }
-                root.title = this.title || this.message;
+                root.title = globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(this) : this.title || this.message;
                 root.addEventListener('contextmenu', (evt) => {
                     log('contextmenu', this, this.hasContext);
                     if (this.hasContext) {
                         evt.preventDefault();
                         evt.stopPropagation();
-                        const menu = new ContextMenu(this);
-                        menu.show(evt);
+                        if (globalThis.__tavernSprintQuickReplies) {
+                            globalThis.__tavernSprintQuickReplies.openContext(this, () => {
+                                const menu = new ContextMenu(this);
+                                menu.show(evt);
+                                return menu;
+                            }).catch(() => {});
+                        } else {
+                            const menu = new ContextMenu(this);
+                            menu.show(evt);
+                        }
                     }
                 });
                 root.addEventListener('click', (evt) => {
@@ -154,8 +163,16 @@ export class QuickReply {
                     expander.addEventListener('click', (evt) => {
                         evt.stopPropagation();
                         evt.preventDefault();
-                        const menu = new ContextMenu(this);
-                        menu.show(evt);
+                        if (globalThis.__tavernSprintQuickReplies) {
+                            globalThis.__tavernSprintQuickReplies.openContext(this, () => {
+                                const menu = new ContextMenu(this);
+                                menu.show(evt);
+                                return menu;
+                            }).catch(() => {});
+                        } else {
+                            const menu = new ContextMenu(this);
+                            menu.show(evt);
+                        }
                     });
                     root.append(expander);
                 }
@@ -197,6 +214,7 @@ export class QuickReply {
                             paste.title = 'Add quick reply from clipboard';
                             paste.addEventListener('click', async () => {
                                 const text = await navigator.clipboard.readText();
+                                globalThis.__tavernSprintQuickReplies?.check();
                                 this.onInsertBefore(text);
                             });
                             actions.append(paste);
@@ -217,6 +235,7 @@ export class QuickReply {
                                         if (inp.files.length > 0) {
                                             for (const file of inp.files) {
                                                 const text = await file.text();
+                                                globalThis.__tavernSprintQuickReplies?.check();
                                                 this.onInsertBefore(text);
                                             }
                                         }
@@ -252,6 +271,7 @@ export class QuickReply {
                             }
                             icon.addEventListener('click', async () => {
                                 let value = await showFontAwesomePicker();
+                                globalThis.__tavernSprintQuickReplies?.check();
                                 this.updateIcon(value);
                             });
                             lblContainer.append(icon);
@@ -312,8 +332,10 @@ export class QuickReply {
                         copy.title = 'Copy quick reply to clipboard';
                         copy.addEventListener('click', async () => {
                             await navigator.clipboard.writeText(JSON.stringify(this));
+                            globalThis.__tavernSprintQuickReplies?.check();
                             copy.classList.add('qr--success');
                             await delay(3010);
+                            globalThis.__tavernSprintQuickReplies?.check();
                             copy.classList.remove('qr--success');
                         });
                         actions.append(copy);
@@ -327,6 +349,7 @@ export class QuickReply {
                         cut.title = 'Cut quick reply to clipboard (copy and remove)';
                         cut.addEventListener('click', async () => {
                             await navigator.clipboard.writeText(JSON.stringify(this));
+                            globalThis.__tavernSprintQuickReplies?.check();
                             this.delete();
                         });
                         actions.append(cut);
@@ -363,6 +386,7 @@ export class QuickReply {
                                     'Remove Quick Reply',
                                     'Are you sure you want to remove this Quick Reply?',
                                 );
+                                globalThis.__tavernSprintQuickReplies?.check();
                                 if (result != POPUP_RESULT.AFFIRMATIVE) {
                                     return;
                                 }
@@ -383,8 +407,10 @@ export class QuickReply {
 
     async showEditor() {
         const response = await fetch('/scripts/extensions/quick-reply/html/qrEditor.html', { cache: 'no-store' });
+        globalThis.__tavernSprintQuickReplies?.check();
         if (response.ok) {
             this.template = document.createRange().createContextualFragment(await response.text()).querySelector('#qr--modalEditor');
+            globalThis.__tavernSprintQuickReplies?.check();
             /**@type {HTMLElement} */
             // @ts-ignore
             const dom = this.template.cloneNode(true);
@@ -403,6 +429,7 @@ export class QuickReply {
             }
             icon.addEventListener('click', async () => {
                 let value = await showFontAwesomePicker();
+                globalThis.__tavernSprintQuickReplies?.check();
                 if (value === null) return;
                 if (this.icon) icon.classList.remove(this.icon);
                 if (value == '') {
@@ -719,6 +746,7 @@ export class QuickReply {
                         const selectionEnd = message.selectionEnd;
                         message.blur();
                         await this.executeFromEditor();
+                        globalThis.__tavernSprintQuickReplies?.check();
                         if (document.activeElement != message) {
                             message.focus();
                             message.selectionStart = selectionStart;
@@ -775,6 +803,7 @@ export class QuickReply {
                 }
             });
             const ac = await setSlashCommandAutoComplete(message, true);
+            globalThis.__tavernSprintQuickReplies?.check();
             message.addEventListener('wheel', (evt) => {
                 updateScrollDebounced(evt);
             });
@@ -1097,6 +1126,7 @@ export class QuickReply {
             this.editorExecuteBtn = executeBtn;
             executeBtn.addEventListener('click', async () => {
                 await this.executeFromEditor();
+                globalThis.__tavernSprintQuickReplies?.check();
             });
             /**@type {HTMLElement}*/
             const executeBtnPause = dom.querySelector('#qr--modal-pause');
@@ -1197,6 +1227,7 @@ export class QuickReply {
             });
 
             await popupResult;
+            globalThis.__tavernSprintQuickReplies?.check();
 
             window.removeEventListener('resize', resizeListener);
         } else {
@@ -1712,6 +1743,7 @@ export class QuickReply {
                 hi.style.height = `${loc.bottom - loc.top}px`;
                 syntax.append(hi);
                 const isStepping = await this.debugController.awaitContinue();
+                globalThis.__tavernSprintQuickReplies?.check();
                 hi.remove();
                 this.editorDebugState.textContent = '';
                 this.editorDebugState.classList.remove('qr--active');
@@ -1719,6 +1751,7 @@ export class QuickReply {
                 return isStepping;
             };
             const result = await this.onDebug(this);
+            globalThis.__tavernSprintQuickReplies?.check();
             if (this.abortController?.signal?.aborted) {
                 this.editorExecuteProgress.classList.add('qr--aborted');
             } else {

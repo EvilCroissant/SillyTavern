@@ -44,8 +44,16 @@ const modes = Object.freeze({
  * @readonly
  */
 const Tokens = Object.freeze({
-/** General capture-all plaintext without macros. Consumes any character that is not the first '{' of a macro opener '{{'. */
-    Plaintext: createToken({ name: 'Plaintext', pattern: /(?:[^{]|\{(?!\{))+/u, line_breaks: true }),
+    /** Plain text up to the first macro opener. */
+    Plaintext: createToken({
+        name: 'Plaintext',
+        pattern: (text, offset) => {
+            const opener = text.indexOf('{{', offset);
+            const end = opener === -1 ? text.length : opener;
+            return end === offset ? null : [text.slice(offset, end)];
+        },
+        line_breaks: true,
+    }),
     /** Single literal '{' that appears immediately before a macro opener '{{' */
     PlaintextOpenBrace: createToken({ name: 'Plaintext.OpenBrace', pattern: /\{(?=\{\{)/ }),
 

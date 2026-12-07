@@ -694,9 +694,7 @@ export function initRossMods() {
     // initial status check
     checkStatusDebounced();
 
-    if (power_user.auto_load_chat) {
-        RA_autoloadchat();
-    }
+    const restoreChat = power_user.auto_load_chat ? RA_autoloadchat() : undefined;
 
     if (power_user.auto_connect) {
         RA_autoconnect();
@@ -1280,4 +1278,5 @@ export function initRossMods() {
             console.log('Ctrl +' + event.key + ' pressed!');
         }
     }
+    return restoreChat;
 }

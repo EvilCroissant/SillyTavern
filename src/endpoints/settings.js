@@ -7,17 +7,21 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import bytes from 'bytes';
 
 import { SETTINGS_FILE } from '../constants.js';
-import { getConfigValue, generateTimestamp, removeOldBackups } from '../util.js';
+import { getConfigValue, generateTimestamp, mapWithConcurrency, removeOldBackups } from '../util.js';
 import { getAllUserHandles, getUserDirectories } from '../users.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
+import { router as catalogRouter, lazyPresetsEnabled, lazyQuickRepliesEnabled } from './settings-catalog.js';
 
 const ENABLE_EXTENSIONS = !!getConfigValue('extensions.enabled', true, 'boolean');
 const ENABLE_EXTENSIONS_AUTO_UPDATE = !!getConfigValue('extensions.autoUpdate', true, 'boolean');
 const ENABLE_ACCOUNTS = !!getConfigValue('enableUserAccounts', false, 'boolean');
 const ENABLE_REQUEST_COMPRESSION = !!getConfigValue('performance.requestCompression.enabled', false, 'boolean');
+const ENABLE_CHARACTER_BOOTSTRAP = !!getConfigValue('performance.characterCatalogStartup', false, 'boolean')
+    && !!getConfigValue('performance.lazyLoadCharacters', false, 'boolean');
 const REQUEST_COMPRESSION_MIN = bytes.parse(getConfigValue('performance.requestCompression.minPayloadSize', '256kb'));
 const REQUEST_COMPRESSION_MAX = bytes.parse(getConfigValue('performance.requestCompression.maxPayloadSize', '8mb'));
 const REQUEST_COMPRESSION_TIMEOUT = Number(getConfigValue('performance.requestCompression.timeout', 3000, 'number'));
+const settingsCollectionConcurrency = 2;
 
 // 10 minutes
 const AUTOSAVE_INTERVAL = 10 * 60 * 1000;
@@ -49,14 +53,14 @@ function triggerAutoSave(handle) {
  * Reads and parses files from a directory.
  * @param {string} directoryPath Path to the directory
  * @param {string} fileExtension File extension
- * @returns {Array} Parsed files
+ * @returns {Promise<Array>} Parsed files
  */
-async function readAndParseFromDirectory(directoryPath, fileExtension = '.json') {
+export async function readAndParseFromDirectory(directoryPath, fileExtension = '.json') {
     const files = (await fsPromises.readdir(directoryPath))
         .filter(x => path.parse(x).ext == fileExtension)
         .sort();
 
-    const parsedFiles = await Promise.all(files.map(async item => {
+    const parsedFiles = await mapWithConcurrency(files, async item => {
         try {
             const file = await fsPromises.readFile(path.join(directoryPath, item), 'utf-8');
             return fileExtension == '.json' ? JSON.parse(file) : file;
@@ -64,7 +68,7 @@ async function readAndParseFromDirectory(directoryPath, fileExtension = '.json')
             // skip
             return undefined;
         }
-    }));
+    }, settingsCollectionConcurrency);
 
     return parsedFiles.filter(item => item !== undefined);
 }
@@ -95,7 +99,7 @@ async function readPresetsFromDirectory(directoryPath, options = {}) {
     } = options;
 
     const files = (await fsPromises.readdir(directoryPath)).sort(sortFunction).filter(x => path.parse(x).ext == fileExtension);
-    const presets = await Promise.all(files.map(async item => {
+    const presets = await mapWithConcurrency(files, async item => {
         try {
             const file = await fsPromises.readFile(path.join(directoryPath, item), 'utf8');
             JSON.parse(file);
@@ -108,7 +112,7 @@ async function readPresetsFromDirectory(directoryPath, options = {}) {
             console.warn(`${item} is not a valid JSON`);
             return undefined;
         }
-    }));
+    }, settingsCollectionConcurrency);
 
     const validPresets = presets.filter(item => item !== undefined);
 
@@ -205,6 +209,7 @@ function getLatestBackup(handle) {
 }
 
 export const router = express.Router();
+router.use('/catalog', catalogRouter);
 
 router.post('/save', function (request, response) {
     try {
@@ -221,6 +226,8 @@ router.post('/save', function (request, response) {
 // Wintermute's code
 router.post('/get', async (request, response) => {
     const directories = request.user.directories;
+    const lazyPresets = lazyPresetsEnabled && request.body?.supportsLazyPresets === true;
+    const lazyQuickReplies = ENABLE_EXTENSIONS && lazyQuickRepliesEnabled && request.body?.supportsLazyQuickReplies === true;
 
     try {
         const [
@@ -239,30 +246,30 @@ router.post('/get', async (request, response) => {
             reasoning,
         ] = await Promise.all([
             fsPromises.readFile(path.join(directories.root, SETTINGS_FILE), 'utf8'),
-            readPresetsFromDirectory(directories.novelAI_Settings, {
+            lazyPresets ? {} : readPresetsFromDirectory(directories.novelAI_Settings, {
                 sortFunction: sortByName(directories.novelAI_Settings),
                 removeFileExtension: true,
             }),
-            readPresetsFromDirectory(directories.openAI_Settings, {
+            lazyPresets ? {} : readPresetsFromDirectory(directories.openAI_Settings, {
                 sortFunction: sortByName(directories.openAI_Settings),
                 removeFileExtension: true,
             }),
-            readPresetsFromDirectory(directories.textGen_Settings, {
+            lazyPresets ? {} : readPresetsFromDirectory(directories.textGen_Settings, {
                 sortFunction: sortByName(directories.textGen_Settings),
                 removeFileExtension: true,
             }),
-            readPresetsFromDirectory(directories.koboldAI_Settings, {
+            lazyPresets ? {} : readPresetsFromDirectory(directories.koboldAI_Settings, {
                 sortFunction: sortByName(directories.koboldAI_Settings),
                 removeFileExtension: true,
             }),
             fsPromises.readdir(directories.worlds),
             readAndParseFromDirectory(directories.themes),
             readAndParseFromDirectory(directories.movingUI),
-            readAndParseFromDirectory(directories.quickreplies),
-            readAndParseFromDirectory(directories.instruct),
-            readAndParseFromDirectory(directories.context),
-            readAndParseFromDirectory(directories.sysprompt),
-            readAndParseFromDirectory(directories.reasoning),
+            lazyQuickReplies ? undefined : readAndParseFromDirectory(directories.quickreplies),
+            lazyPresets ? undefined : readAndParseFromDirectory(directories.instruct),
+            lazyPresets ? undefined : readAndParseFromDirectory(directories.context),
+            lazyPresets ? undefined : readAndParseFromDirectory(directories.sysprompt),
+            lazyPresets ? undefined : readAndParseFromDirectory(directories.reasoning),
         ]);
 
         const world_names = worldFiles
@@ -272,6 +279,9 @@ router.post('/get', async (request, response) => {
 
         return response.send({
             settings,
+            ...(lazyPresets ? { lazyPresets } : {}),
+            ...(lazyQuickReplies ? { lazyQuickReplies } : {}),
+            ...(ENABLE_CHARACTER_BOOTSTRAP ? { characterCatalogStartup: true } : {}),
             koboldai_settings,
             koboldai_setting_names,
             world_names,

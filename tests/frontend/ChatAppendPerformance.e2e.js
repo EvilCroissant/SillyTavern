@@ -96,6 +96,39 @@ test.describe('Chat append performance', () => {
         expect(result.lastMesCount).toBe(1);
     });
 
+    test('inserts overlapping history requests only once and honors the deepest request', async ({ page }) => {
+        const result = await page.evaluate(async () => {
+            const { newAssistantChat, printMessages, showMoreMessages, chat } = await import('./script.js');
+            const { power_user } = await import('./scripts/power-user.js');
+            await newAssistantChat({ temporary: true });
+            power_user.chat_truncation = 20;
+            chat.splice(0, chat.length, ...Array.from({ length: 70 }, (_, index) => ({
+                name: 'User',
+                is_user: true,
+                is_system: false,
+                send_date: new Date().toISOString(),
+                mes: `Historical message ${index}`,
+                extra: {},
+            })));
+
+            const container = document.querySelector('#chat');
+            container.replaceChildren();
+            await printMessages();
+            await Promise.all([showMoreMessages(20), showMoreMessages(20), showMoreMessages(30)]);
+            const afterOverlap = Array.from(container.querySelectorAll(':scope > .mes'),
+                element => Number(element.getAttribute('mesid')));
+
+            await showMoreMessages(20);
+            const afterFinal = Array.from(container.querySelectorAll(':scope > .mes'),
+                element => Number(element.getAttribute('mesid')));
+            return { afterOverlap, afterFinal, hasMore: Boolean(container.querySelector('#show_more_messages')) };
+        });
+
+        expect(result.afterOverlap).toEqual(Array.from({ length: 50 }, (_, index) => index + 20));
+        expect(result.afterFinal).toEqual(Array.from({ length: 70 }, (_, index) => index));
+        expect(result.hasMore).toBe(false);
+    });
+
     test('updates only affected swipe controls when appending to a long chat', async ({ page }) => {
         const result = await page.evaluate(async () => {
             const { newAssistantChat } = await import('./script.js');

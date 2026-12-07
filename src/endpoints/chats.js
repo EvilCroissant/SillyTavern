@@ -8,6 +8,7 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import _ from 'lodash';
 
+import { minimumIndexedChatSize, readChatPreview } from '../chat-line-index.js';
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import {
     getConfigValue,
@@ -28,6 +29,7 @@ const maxTotalChatBackups = Number(getConfigValue('backups.chat.maxTotalBackups'
 const throttleInterval = Number(getConfigValue('backups.chat.throttleInterval', 10_000, 'number'));
 const checkIntegrity = !!getConfigValue('backups.chat.checkIntegrity', true, 'boolean');
 const chatScanConcurrency = 8;
+const chatReadBlockSize = 512 * 1024;
 
 export const CHAT_BACKUPS_PREFIX = 'chat_';
 const PRE_OVERWRITE_BACKUPS_PREFIX = 'chat_pre_overwrite_';
@@ -496,17 +498,51 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         return chatData;
     }
 
+    const applyMetadata = line => {
+        const jsonData = tryParse(line);
+        if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
+            chatData.chat_metadata = jsonData.chat_metadata;
+        }
+    };
+
+    const finishPreview = (lastLine, itemCounter, matched) => {
+        if (!lastLine) return chatData;
+
+        chatData.match = matched;
+        const jsonData = tryParse(lastLine);
+        if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
+            chatData.chat_items = itemCounter - 1;
+            chatData.mes = jsonData.mes || '[The message is empty]';
+            chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
+        } else {
+            // Keep a degraded preview when an otherwise intact chat has a malformed tail.
+            console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
+            chatData.chat_items = Math.max(itemCounter - 2, 0);
+            chatData.mes = '[The message is empty]';
+        }
+        return chatData;
+    };
+
+    if (!hasMatcher && stats.size >= minimumIndexedChatSize) {
+        try {
+            const preview = await readChatPreview(pathToFile, withMetadata);
+            if (preview) {
+                if (withMetadata) applyMetadata(preview.firstLine);
+                return finishPreview(preview.lastLine, preview.itemCounter, true);
+            }
+        } catch (error) {
+            if (error.code === 'ENOENT') return chatVanished();
+            throw error;
+        }
+    }
+
     return new Promise((res, rej) => {
         const fileStream = fs.createReadStream(pathToFile);
 
         // The file can still disappear between the stat above and the stream opening
-        fileStream.on('error', (error) => {
-            if (error.code === 'ENOENT') {
-                res(chatVanished());
-                return;
-            }
-            rej(error);
-        });
+        let readError;
+        const recordError = error => { readError = error; };
+        fileStream.on('error', recordError);
 
         const rl = readline.createInterface({
             input: fileStream,
@@ -514,23 +550,14 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         });
 
         // readline re-emits input stream errors; without a listener the emit throws
-        rl.on('error', (error) => {
-            if (error.code === 'ENOENT') {
-                res(chatVanished());
-                return;
-            }
-            rej(error);
-        });
+        rl.on('error', recordError);
 
         let lastLine;
         let itemCounter = 0;
         let hasAnyMatch = false;
         rl.on('line', (line) => {
             if (withMetadata && itemCounter === 0) {
-                const jsonData = tryParse(line);
-                if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
-                    chatData.chat_metadata = jsonData.chat_metadata;
-                }
+                applyMetadata(line);
             }
             // Stop parsing messages for matching once all search terms have been found.
             if (hasMatcher && !hasAnyMatch && itemCounter > 0) {
@@ -542,31 +569,17 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
             itemCounter++;
             lastLine = line;
         });
-        rl.on('close', () => {
-            if (lastLine) {
-                const jsonData = tryParse(lastLine);
-                if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
-                    chatData.chat_items = (itemCounter - 1);
-                    chatData.mes = jsonData.mes || '[The message is empty]';
-                    chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-
-                    res(chatData);
-                } else {
-                    // The last line is unparseable or lacks known fields (e.g. a truncated write or an external edit).
-                    // Resolve a degraded preview from the stat data instead of hiding an otherwise intact chat
-                    // from the chat list, search and recents.
-                    console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
-                    // Exclude both the metadata line and the unreadable trailing line.
-                    chatData.chat_items = Math.max(itemCounter - 2, 0);
-                    chatData.mes = '[The message is empty]';
-                    chatData.match = hasMatcher ? hasAnyMatch : true;
-                    res(chatData);
-                }
-            } else {
-                // The file was truncated after the stat reported a non-zero size; treat it like an empty chat
-                res(chatData);
+        // Keep the caller's concurrency slot until the descriptor is closed.
+        fileStream.on('close', () => {
+            if (readError?.code === 'ENOENT') {
+                res(chatVanished());
+                return;
             }
+            if (readError) {
+                rej(readError);
+                return;
+            }
+            res(finishPreview(lastLine, itemCounter, hasMatcher ? hasAnyMatch : true));
         });
     });
 }
@@ -663,26 +676,40 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
 /**
  * Gets the chat as an object.
  * @param {string} chatFilePath The full chat file path.
- * @returns {Array} Parsed chat records. A missing or empty file returns [].
+ * @returns {Promise<object[]>} Parsed chat records. A missing or empty file returns [].
  * @throws {Error} If an existing file cannot be read or contains invalid JSON.
  */
-export function getChatData(chatFilePath) {
-    if (!fs.existsSync(chatFilePath)) {
+export async function getChatData(chatFilePath) {
+    const chatData = [];
+    const appendRecord = line => {
+        if (line.trim().length === 0) return;
+        const item = tryParse(chatData.length === 0 ? line.replace(/^\uFEFF/, '') : line);
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new Error(`Chat file contains invalid JSON: ${chatFilePath}`);
+        }
+        chatData.push(item);
+    };
+
+    // Keep only the fragments of a record that spans multiple chunks.
+    const fragments = [];
+    try {
+        for await (const chunk of fs.createReadStream(chatFilePath, { encoding: 'utf8', highWaterMark: chatReadBlockSize })) {
+            const lines = chunk.split('\n');
+            const tail = lines.pop();
+            if (lines.length > 0 && fragments.length > 0) {
+                fragments.push(lines[0]);
+                lines[0] = fragments.join('');
+                fragments.length = 0;
+            }
+            for (const line of lines) appendRecord(line);
+            if (tail) fragments.push(tail);
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
         console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
         return [];
     }
-
-    const chatJSON = fs.readFileSync(chatFilePath, 'utf8');
-    if (chatJSON.length === 0) {
-        console.warn(`File is empty: ${chatFilePath}. The chat does not exist or is empty.`);
-        return [];
-    }
-
-    const lines = chatJSON.split('\n').filter(line => line.trim().length > 0);
-    const chatData = lines.map((line, index) => tryParse(index === 0 ? line.replace(/^\uFEFF/, '') : line));
-    if (chatData.some(item => !item || typeof item !== 'object' || Array.isArray(item))) {
-        throw new Error(`Chat file contains invalid JSON: ${chatFilePath}`);
-    }
+    if (fragments.length > 0) appendRecord(fragments.join(''));
     if (chatData.length === 1) {
         throw new Error(`Chat file contains a header but no messages: ${chatFilePath}`);
     }
@@ -690,7 +717,7 @@ export function getChatData(chatFilePath) {
     return chatData;
 }
 
-router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
+router.post('/get', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const dirName = String(request.body.avatar_url).replace('.png', '');
         const directoryPath = path.join(request.user.directories.chats, dirName);
@@ -715,7 +742,7 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
         response.set('X-Chat-File-Exists', String(fs.existsSync(chatFilePath)));
 
-        return response.send(getChatData(chatFilePath));
+        return response.send(await getChatData(chatFilePath));
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
@@ -973,16 +1000,20 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
     }
 });
 
-router.post('/group/get', (request, response) => {
-    if (!request.body || !request.body.id) {
-        return response.sendStatus(400);
+router.post('/group/get', async (request, response, next) => {
+    try {
+        if (!request.body || !request.body.id) {
+            return response.sendStatus(400);
+        }
+
+        const id = request.body.id;
+        const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
+        response.set('X-Chat-File-Exists', String(fs.existsSync(chatFilePath)));
+
+        return response.send(await getChatData(chatFilePath));
+    } catch (error) {
+        return next(error);
     }
-
-    const id = request.body.id;
-    const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
-    response.set('X-Chat-File-Exists', String(fs.existsSync(chatFilePath)));
-
-    return response.send(getChatData(chatFilePath));
 });
 
 router.post('/group/info', async (request, response) => {
@@ -1287,15 +1318,16 @@ router.post('/recent', async function (request, response) {
 
             return b.mtime - a.mtime;
         }).slice(0, max);
-        const jsonFilesPromise = recentChats.map((file) => {
-            const withMetadata = !!request.body.metadata;
-            return file.groupId
-                ? getChatInfo(file.filePath, { group: file.groupId }, withMetadata)
-                : getChatInfo(file.filePath, { avatar: file.pngFile }, withMetadata);
-        });
-
-        const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);
-        const validFiles = chatData.filter(i => i.file_name);
+        const withMetadata = !!request.body.metadata;
+        const chatData = await mapWithConcurrency(recentChats, async file => {
+            const additionalData = file.groupId ? { group: file.groupId } : { avatar: file.pngFile };
+            try {
+                return await getChatInfo(file.filePath, additionalData, withMetadata);
+            } catch {
+                return null;
+            }
+        }, chatScanConcurrency);
+        const validFiles = chatData.filter(i => i?.file_name);
 
         return response.send(validFiles);
     } catch (error) {

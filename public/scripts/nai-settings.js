@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import {
     abortStatusCheck,
     event_types,
@@ -216,7 +217,7 @@ export function loadNovelSettings(data, settings) {
     novelai_setting_names = data.novelai_setting_names;
     novelai_settings = data.novelai_settings;
     novelai_settings.forEach(function (item, i, arr) {
-        novelai_settings[i] = JSON.parse(item);
+        novelai_settings[i] = data.lazyPresets ? item : JSON.parse(item);
     });
 
     $('#settings_preset_novel').empty();
@@ -886,12 +887,19 @@ export function initNovelAISettings() {
         await getStatusNovel();
     });
 
-    $('#settings_preset_novel').on('change', async function () {
-        nai_settings.preset_settings_novel = $('#settings_preset_novel').find(':selected').text();
-        const preset = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
-        loadNovelPreset(preset);
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'novel', name: nai_settings.preset_settings_novel });
+    $('#settings_preset_novel').on('change', function () {
+        const apply = async (_body, applied) => {
+            const token = catalog?.token('novelai');
+            nai_settings.preset_settings_novel = $('#settings_preset_novel').find(':selected').text();
+            const preset = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
+            loadNovelPreset(preset);
+            saveSettingsDebounced();
+            if (catalog && !catalog.isCurrent('novelai', token)) return;
+            applied?.();
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'novel', name: nai_settings.preset_settings_novel });
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('novelai', novelai_settings[novelai_setting_names[$('#settings_preset_novel').find(':selected').text()]], novelai_settings, apply) : apply();
     });
 
     $('#streaming_novel').on('input', function () {

@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, afterEach, describe, test, expect, jest } from '
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 // chats.js reads these config values at module load. Environment variables take
 // precedence over config.yaml, so the module imports without a config file.
@@ -141,5 +142,68 @@ describe('getChatInfo', () => {
         const nonMatching = await chats.getChatInfo(chatFile, {}, false, line => line.includes('nope'));
         expect(nonMatching.match).toBe(false);
         expect(nonMatching.file_name).toBe('chat.jsonl');
+    });
+
+    test('indexes long chats across block boundaries and refreshes after replacement', async () => {
+        const header = JSON.stringify({ chat_metadata: { title: '中文' } });
+        const firstLine = header + ' '.repeat(64 * 1024 - 1 - Buffer.byteLength(header));
+        const middle = JSON.stringify({ name: 'Char', mes: '中'.repeat(96 * 1024) });
+        const tail = JSON.stringify({ name: 'Char', mes: '🌙', send_date: '2026-01-02T00:00:00.000Z' });
+        fs.writeFileSync(chatFile, firstLine + '\r\n' + middle + '\r' + tail + '\n');
+        const baseline = await chats.getChatInfo(chatFile, {}, true, () => true);
+        expect(baseline).toMatchObject({ chat_items: 2, mes: '🌙', chat_metadata: { title: '中文' } });
+        expect(await chats.getChatInfo(chatFile)).toMatchObject({ chat_items: 2, mes: '🌙' });
+        expect(await chats.getChatInfo(chatFile, {}, true)).toEqual(baseline);
+
+        const temporary = path.join(tmpDir, 'replacement.jsonl');
+        fs.writeFileSync(temporary, firstLine + '\r\n' + middle + '\r' + tail.replace('🌙', '🌟') + '\n');
+        const originalStat = fs.statSync(chatFile);
+        fs.utimesSync(temporary, originalStat.atime, originalStat.mtime);
+        fs.renameSync(temporary, chatFile);
+        expect(await chats.getChatInfo(chatFile, {}, true)).toMatchObject({ chat_items: 2, mes: '🌟' });
+        expect((await chats.getChatInfo(chatFile, {}, false, text => text.includes('中'))).match).toBe(true);
+    });
+
+    test('retains degraded preview and blank-tail semantics when indexed', async () => {
+        const middle = JSON.stringify({ name: 'Char', mes: 'x'.repeat(256 * 1024) });
+        const header = JSON.stringify({ chat_metadata: { note: true } });
+        for (const tail of ['broken', '']) {
+            fs.writeFileSync(chatFile, [header, middle, tail, ''].join('\n'));
+            const baseline = await chats.getChatInfo(chatFile, {}, true, () => true);
+            expect(await chats.getChatInfo(chatFile, {}, true)).toEqual(baseline);
+            expect(await chats.getChatInfo(chatFile, {}, true)).toEqual(baseline);
+        }
+    });
+
+    test('reuses the persisted offsets in a fresh process', async () => {
+        const middle = JSON.stringify({ name: 'Char', mes: 'x'.repeat(512 * 1024) });
+        fs.writeFileSync(chatFile, makeChatJsonl().replace('\n', '\n' + middle + '\n'));
+        globalThis.DATA_ROOT = tmpDir;
+        try {
+            await chats.getChatInfo(chatFile, {}, true);
+            const script = [
+                "import fs from 'node:fs/promises';",
+                'globalThis.DATA_ROOT = process.argv[1];',
+                `const { readChatPreview } = await import(${JSON.stringify(new URL('../src/chat-line-index.js', import.meta.url).href)});`,
+                'const open = fs.open;',
+                'fs.open = async (...args) => {',
+                '    const file = await open(...args);',
+                '    if (args[0] === process.argv[2]) {',
+                '        const read = file.read.bind(file);',
+                '        file.read = (buffer, offset, length, position) => {',
+                "            if (length >= 65536) throw new Error('unexpected full scan');",
+                '            return read(buffer, offset, length, position);',
+                '        };',
+                '    }',
+                '    return file;',
+                '};',
+                'console.log(JSON.stringify(await readChatPreview(process.argv[2], true)));',
+            ].join('\n');
+            const result = execFileSync(process.execPath, ['--input-type=module', '-e', script, tmpDir, chatFile], { encoding: 'utf8' });
+            expect(JSON.parse(result)).toMatchObject({ itemCounter: 4 });
+            expect(JSON.parse(JSON.parse(result).lastLine)).toMatchObject({ mes: 'Second message' });
+        } finally {
+            delete globalThis.DATA_ROOT;
+        }
     });
 });

@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { Popup } from '../../../../popup.js';
 import { getSortableDelay } from '../../../../utils.js';
 import { log, warn } from '../../index.js';
@@ -52,8 +53,10 @@ export class SettingsUi {
     async render() {
         if (!this.dom) {
             const response = await fetch('/scripts/extensions/quick-reply/html/settings.html', { cache: 'no-store' });
+            globalThis.__tavernSprintQuickReplies?.check();
             if (response.ok) {
                 this.template = document.createRange().createContextualFragment(await response.text()).querySelector('#qr--settings');
+                globalThis.__tavernSprintQuickReplies?.check();
                 // @ts-ignore
                 this.dom = this.template.cloneNode(true);
                 this.prepareDom();
@@ -130,6 +133,7 @@ export class SettingsUi {
         const importFile = this.dom.querySelector('#qr--set-importFile');
         importFile.addEventListener('change', async () => {
             await this.importQrSet(importFile.files);
+            globalThis.__tavernSprintQuickReplies?.check();
             importFile.value = null;
         });
         this.dom.querySelector('#qr--set-import').addEventListener('click', () => importFile.click());
@@ -141,6 +145,7 @@ export class SettingsUi {
         });
         this.dom.querySelector('#qr--set-paste').addEventListener('click', async () => {
             const text = await navigator.clipboard.readText();
+            globalThis.__tavernSprintQuickReplies?.check();
             this.currentQrSet.addQuickReplyFromText(text);
         });
         this.dom.querySelector('#qr--set-importQr').addEventListener('click', async () => {
@@ -151,6 +156,7 @@ export class SettingsUi {
                     if (inp.files.length > 0) {
                         for (const file of inp.files) {
                             const text = await file.text();
+                            globalThis.__tavernSprintQuickReplies?.check();
                             this.currentQrSet.addQuickReply(JSON.parse(text));
                         }
                     }
@@ -189,8 +195,10 @@ export class SettingsUi {
         let initialColorChange = true;
         this.color = this.dom.querySelector('#qr--color');
         // @ts-ignore
-        this.color.color = this.currentQrSet?.color ?? 'transparent';
+        if (globalThis.__tavernSprintQuickReplies) globalThis.__tavernSprintQuickReplies.syncColor(this, this.currentQrSet?.color ?? 'transparent');
+        else this.color.color = this.currentQrSet?.color ?? 'transparent';
         this.color.addEventListener('change', (evt) => {
+            if (globalThis.__tavernSprintQuickReplies) { globalThis.__tavernSprintQuickReplies.changeColor(this, evt.detail?.rgb); return; }
             if (!this.dom.closest('body')) return;
             const qrs = this.currentQrSet;
             if (initialColorChange) {
@@ -206,6 +214,7 @@ export class SettingsUi {
         });
         // @ts-ignore
         this.dom.querySelector('#qr--colorClear').addEventListener('click', (evt) => {
+            if (globalThis.__tavernSprintQuickReplies) { globalThis.__tavernSprintQuickReplies.clearColor(this); return; }
             const qrs = this.currentQrSet;
             // @ts-ignore
             this.color.color = 'transparent';
@@ -227,7 +236,8 @@ export class SettingsUi {
         this.placeBeforeInput.checked = this.currentQrSet.placeBeforeInput;
         this.injectInput.checked = this.currentQrSet.injectInput;
         // @ts-ignore
-        this.color.color = this.currentQrSet.color ?? 'transparent';
+        if (globalThis.__tavernSprintQuickReplies) globalThis.__tavernSprintQuickReplies.syncColor(this, this.currentQrSet.color ?? 'transparent');
+        else this.color.color = this.currentQrSet.color ?? 'transparent';
         this.onlyBorderColor.checked = this.currentQrSet.onlyBorderColor;
         this.qrList.innerHTML = '';
         const qrsDom = this.currentQrSet.renderSettings();
@@ -300,13 +310,16 @@ export class SettingsUi {
 
     async deleteQrSet() {
         const confirmed = await Popup.show.confirm('Delete Quick Reply Set', `Are you sure you want to delete the Quick Reply Set "${this.currentQrSet.name}"?<br>This cannot be undone.`);
+        globalThis.__tavernSprintQuickReplies?.check();
         if (confirmed) {
             await this.doDeleteQrSet(this.currentQrSet);
+            globalThis.__tavernSprintQuickReplies?.check();
             this.rerender();
         }
     }
     async doDeleteQrSet(qrs) {
         await qrs.delete();
+        globalThis.__tavernSprintQuickReplies?.check();
         //TODO (HACK) should just bubble up from QuickReplySet.delete() but that would require proper or at least more comples onDelete listeners
         for (let i = this.settings.config.setList.length - 1; i >= 0; i--) {
             if (this.settings.config.setList[i].set == qrs) {
@@ -332,6 +345,7 @@ export class SettingsUi {
 
     async renameQrSet() {
         const newName = await Popup.show.input('Rename Quick Reply Set', 'Enter a new name:', this.currentQrSet.name);
+        globalThis.__tavernSprintQuickReplies?.check();
         if (newName && newName.length > 0) {
             const existingSet = QuickReplySet.get(newName);
             if (existingSet) {
@@ -341,6 +355,7 @@ export class SettingsUi {
             const oldName = this.currentQrSet.name;
             this.currentQrSet.name = newName;
             await this.currentQrSet.save();
+            globalThis.__tavernSprintQuickReplies?.check();
 
             // Update it in both set lists
             this.settings.config.setList.forEach(set => {
@@ -378,13 +393,16 @@ export class SettingsUi {
 
     async addQrSet() {
         const name = await Popup.show.input('Create a new Quick Reply Set', 'Enter a name for the new Quick Reply Set:');
+        globalThis.__tavernSprintQuickReplies?.check();
         if (name && name.length > 0) {
             const oldQrs = QuickReplySet.get(name);
             if (oldQrs) {
                 const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${name}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
+                globalThis.__tavernSprintQuickReplies?.check();
                 if (replace) {
                     const idx = QuickReplySet.list.indexOf(oldQrs);
                     await this.doDeleteQrSet(oldQrs);
+                    globalThis.__tavernSprintQuickReplies?.check();
                     const qrs = new QuickReplySet();
                     qrs.name = name;
                     qrs.addQuickReply();
@@ -427,12 +445,14 @@ export class SettingsUi {
     async importQrSet(/**@type {FileList}*/files) {
         for (let i = 0; i < files.length; i++) {
             await this.importSingleQrSet(files.item(i));
+            globalThis.__tavernSprintQuickReplies?.check();
         }
     }
     async importSingleQrSet(/**@type {File}*/file) {
         log('FILE', file);
         try {
             const text = await file.text();
+            globalThis.__tavernSprintQuickReplies?.check();
             const props = JSON.parse(text);
             if (!Number.isInteger(props.version) || typeof props.name != 'string') {
                 toastr.error(`The file "${file.name}" does not appear to be a valid quick reply set.`);
@@ -445,11 +465,14 @@ export class SettingsUi {
                 const oldQrs = QuickReplySet.get(props.name);
                 if (oldQrs) {
                     const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${props.name}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
+                    globalThis.__tavernSprintQuickReplies?.check();
                     if (replace) {
                         const idx = QuickReplySet.list.indexOf(oldQrs);
                         await this.doDeleteQrSet(oldQrs);
+                        globalThis.__tavernSprintQuickReplies?.check();
                         QuickReplySet.list.splice(idx, 0, qrs);
                         await qrs.save();
+                        globalThis.__tavernSprintQuickReplies?.check();
                         this.rerender();
                         this.currentSet.value = qrs.name;
                         this.onQrSetChange();
@@ -465,6 +488,7 @@ export class SettingsUi {
                         QuickReplySet.list.push(qrs);
                     }
                     await qrs.save();
+                    globalThis.__tavernSprintQuickReplies?.check();
                     const opt = document.createElement('option'); {
                         opt.value = qrs.name;
                         opt.textContent = qrs.name;
@@ -500,6 +524,7 @@ export class SettingsUi {
 
     async duplicateQrSet() {
         const newName = await Popup.show.input('Duplicate Quick Reply Set', 'Enter a name for the new Quick Reply Set:', `${this.currentQrSet.name} (Copy)`);
+        globalThis.__tavernSprintQuickReplies?.check();
         if (newName && newName.length > 0) {
             const existingSet = QuickReplySet.get(newName);
             if (existingSet) {

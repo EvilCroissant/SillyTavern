@@ -2,10 +2,11 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { promises as fsPromises } from 'node:fs';
 import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import writeFileAtomic, { sync as writeFileAtomicSync } from 'write-file-atomic';
 import yaml from 'yaml';
 import _ from 'lodash';
 import mime from 'mime-types';
@@ -16,8 +17,9 @@ import { AVATAR_WIDTH, AVATAR_HEIGHT, DEFAULT_AVATAR_PATH } from '../constants.j
 import { default as validateAvatarUrlMiddleware, getFileNameValidationFunction, forbiddenRegExp } from '../middleware/validateFileName.js';
 import { deepMerge, humanizedDateTime, tryParse, MemoryLimitedMap, getConfigValue, mapWithConcurrency, mutateJsonString, clientRelativePath, getUniqueName, sanitizeSafeCharacterReplacements, getArrayBufferSlice } from '../util.js';
 import { TavernCardValidator } from '../validator/TavernCardValidator.js';
-import { parse, read, write } from '../character-card-parser.js';
-import { readWorldInfoFile } from './worldinfo.js';
+import { parse, read, stripCharacterMetadata, write } from '../character-card-parser.js';
+import { calculateDataSize, charaFormatData, convertToV2, getCharaCardV2, readFromV2, toShallow } from '../character-projection.js';
+import { characterWorker } from '../character-worker.js';
 import { invalidateThumbnail } from './thumbnails.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
@@ -29,12 +31,19 @@ import cacheBuster from '../middleware/cacheBuster.js';
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
 const memoryCache = new MemoryLimitedMap(memoryCacheCapacity);
+/** @type {Map<string, Promise<string>>} */
+const pendingCharacterReads = new Map();
 // Some Android devices require tighter memory management
 const isAndroid = process.platform === 'android';
 // Use shallow character data for the character list
 const useShallowCharacters = !!getConfigValue('performance.lazyLoadCharacters', false, 'boolean');
 const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean');
+const useCharacterWorker = !!getConfigValue('performance.characterSummaryWorker', true, 'boolean');
+const enableCharacterBootstrap = useShallowCharacters && !!getConfigValue('performance.characterCatalogStartup', false, 'boolean');
+const characterListConcurrency = 2;
 const chatListScanConcurrency = 8;
+const maxCharacterSummaryBytes = 128 * 1024;
+const characterSummaryVersion = 1;
 
 class DiskCache {
     /**
@@ -49,7 +58,7 @@ class DiskCache {
      */
     static SYNC_INTERVAL = 5 * 60 * 1000;
 
-    /** @type {import('node-persist').LocalStorage} */
+    /** @type {Promise<import('node-persist').LocalStorage>} */
     #instance;
 
     /** @type {NodeJS.Timeout} */
@@ -91,7 +100,7 @@ class DiskCache {
             const directories = [...this.syncQueue].map(entry => getUserDirectories(entry));
             this.syncQueue.clear();
 
-            await this.verify(directories);
+            await this.verify(directories, false);
         } catch (error) {
             console.error('Error while synchronizing cache entries:', error);
         }
@@ -106,7 +115,7 @@ class DiskCache {
             return this.#instance;
         }
 
-        this.#instance = storage.create({
+        const cache = storage.create({
             dir: this.cachePath,
             ttl: false,
             forgiveParseErrors: true,
@@ -114,17 +123,23 @@ class DiskCache {
             // @ts-ignore
             maxFileDescriptors: 100,
         });
-        await this.#instance.init();
-        this.#syncInterval = setInterval(this.#syncCacheEntries.bind(this), DiskCache.SYNC_INTERVAL);
+        this.#instance = cache.init().then(() => {
+            this.#syncInterval = setInterval(this.#syncCacheEntries.bind(this), DiskCache.SYNC_INTERVAL);
+            return cache;
+        }).catch(error => {
+            this.#instance = undefined;
+            throw error;
+        });
         return this.#instance;
     }
 
     /**
      * Verifies disk cache size and prunes it if necessary.
      * @param {import('../users.js').UserDirectoryList[]} directoriesList List of user directories
+     * @param {boolean} pruneSummaries Whether the list includes all users
      * @returns {Promise<void>}
      */
-    async verify(directoriesList) {
+    async verify(directoriesList, pruneSummaries = true) {
         try {
             if (!useDiskCache) {
                 return;
@@ -138,10 +153,15 @@ class DiskCache {
                     const filePath = path.join(dir.characters, file.name);
                     const cacheKey = getCacheKey(filePath);
                     validKeys.add(path.parse(cache.getDatumPath(cacheKey)).base);
+                    if (pruneSummaries) validKeys.add(getSummaryFileName(filePath));
                 }
             }
             for (const key of this.hashedKeys) {
-                if (!validKeys.has(key)) {
+                if (/^[a-f0-9]{64}\.summary\.json$/.test(key)) {
+                    if (pruneSummaries && !validKeys.has(key)) {
+                        await fsPromises.rm(path.join(this.cachePath, key), { force: true });
+                    }
+                } else if (!validKeys.has(key)) {
                     await cache.removeItem(key);
                 }
             }
@@ -158,6 +178,16 @@ class DiskCache {
 }
 
 export const diskCache = new DiskCache();
+
+/** @param {string} filePath */
+function getSummaryFileName(filePath) {
+    return `${createHash('sha256').update(path.resolve(filePath)).digest('hex')}.summary.json`;
+}
+
+/** @param {import('node:fs').BigIntStats} stat */
+function getSummaryRevision(stat) {
+    return `${characterSummaryVersion}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
 
 /**
  * Gets the cache key for the specified image file.
@@ -176,14 +206,32 @@ function getCacheKey(inputFile) {
 /**
  * Reads the character card from the specified image file.
  * @param {string} inputFile - Path to the image file
- * @param {string} inputFormat - 'png'
- * @returns {Promise<string | undefined>} - Character card data
+ * @returns {Promise<string>} - Character card data
  */
-async function readCharacterData(inputFile, inputFormat = 'png') {
+async function readCharacterData(inputFile) {
     const cacheKey = getCacheKey(inputFile);
     if (memoryCache.has(cacheKey)) {
         return memoryCache.get(cacheKey);
     }
+
+    const pendingRead = pendingCharacterReads.get(cacheKey);
+    if (pendingRead) return pendingRead;
+
+    const read = loadCharacterData(inputFile, cacheKey);
+    pendingCharacterReads.set(cacheKey, read);
+    try {
+        return await read;
+    } finally {
+        pendingCharacterReads.delete(cacheKey);
+    }
+}
+
+/**
+ * @param {string} inputFile Path to a PNG character card
+ * @param {string} cacheKey Versioned key for this file
+ * @returns {Promise<string>}
+ */
+async function loadCharacterData(inputFile, cacheKey) {
     if (useDiskCache) {
         try {
             const cache = await diskCache.instance();
@@ -196,7 +244,7 @@ async function readCharacterData(inputFile, inputFormat = 'png') {
         }
     }
 
-    const result = await parse(inputFile, inputFormat);
+    const result = await parse(inputFile);
     !isAndroid && memoryCache.set(cacheKey, result);
     if (useDiskCache) {
         try {
@@ -313,7 +361,7 @@ export async function applyAvatarCropResize(jimp, crop) {
  * @returns {Promise<Buffer>} Image buffer
  */
 async function parseImageBuffer(buffer, crop) {
-    const image = await Jimp.fromBuffer(buffer);
+    const image = await Jimp.fromBuffer(stripCharacterMetadata(buffer));
     return await applyAvatarCropResize(image, crop);
 }
 
@@ -324,13 +372,14 @@ async function parseImageBuffer(buffer, crop) {
  * @returns {Promise<Buffer>} Image buffer
  */
 async function tryReadImage(imgPath, crop) {
+    const source = await fsPromises.readFile(imgPath);
     try {
-        const rawImg = await Jimp.read(imgPath);
+        const rawImg = await Jimp.read(stripCharacterMetadata(source));
         return await applyAvatarCropResize(rawImg, crop);
     } catch (error) {
         // If it's an unsupported type of image (APNG) - just read the file as buffer
         console.error(`Failed to read image: ${imgPath}`, error);
-        return fs.readFileSync(imgPath);
+        return source;
     }
 }
 
@@ -340,60 +389,65 @@ async function tryReadImage(imgPath, crop) {
  * @param  {string} charDir The directory where the chats are stored.
  * @return { {chatSize: number, dateLastChat: number} }         The total chat size.
  */
-const calculateChatSize = (charDir) => {
+const calculateChatSize = async (charDir) => {
     let chatSize = 0;
     let dateLastChat = 0;
 
-    if (fs.existsSync(charDir)) {
-        const chats = fs.readdirSync(charDir);
-        if (Array.isArray(chats) && chats.length) {
-            for (const chat of chats) {
-                const chatStat = fs.statSync(path.join(charDir, chat));
-                chatSize += chatStat.size;
-                dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
-            }
-        }
+    const chats = await fsPromises.readdir(charDir).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+    });
+    for (const chat of chats) {
+        const chatStat = await fsPromises.stat(path.join(charDir, chat)).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+        });
+        if (!chatStat) continue;
+        chatSize += chatStat.size;
+        dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
     }
 
     return { chatSize, dateLastChat };
 };
 
-// Calculate the total string length of the data object
-const calculateDataSize = (data) => {
-    return typeof data === 'object' ? Object.values(data).reduce((acc, val) => acc + String(val).length, 0) : 0;
-};
+/**
+ * @param {string} cacheFile
+ * @param {string} revision
+ */
+async function readCharacterSummary(cacheFile, revision) {
+    try {
+        const stored = tryParse(await fsPromises.readFile(cacheFile, 'utf8'));
+        if (stored?.revision === revision && stored.summary?.shallow === true) {
+            const { summary } = stored;
+            if (stored.generateChatName) summary.chat = `${summary.name} - ${humanizedDateTime()}`;
+            return summary;
+        }
+    } catch (error) {
+        if (error.code !== 'ENOENT') console.warn('Error while reading the character summary cache:', error);
+    }
+    return null;
+}
 
 /**
- * Only get fields that are used to display the character list.
- * @param {object} character Character object
- * @returns {{shallow: true, [key: string]: any}} Shallow character
+ * @param {string} cacheFile
+ * @param {string} revision
+ * @param {ReturnType<typeof toShallow>} summary
+ * @param {boolean} generateChatName
  */
-const toShallow = (character) => {
-    return {
-        shallow: true,
-        name: character.name,
-        avatar: character.avatar,
-        chat: character.chat,
-        fav: character.fav,
-        date_added: character.date_added,
-        create_date: character.create_date,
-        date_last_chat: character.date_last_chat,
-        chat_size: character.chat_size,
-        data_size: character.data_size,
-        tags: character.tags,
-        data: {
-            name: _.get(character, 'data.name', ''),
-            character_version: _.get(character, 'data.character_version', ''),
-            creator: _.get(character, 'data.creator', ''),
-            creator_notes: _.get(character, 'data.creator_notes', ''),
-            tags: _.get(character, 'data.tags', []),
-            extensions: {
-                fav: _.get(character, 'data.extensions.fav', false),
-                world: _.get(character, 'data.extensions.world', ''),
-            },
-        },
-    };
-};
+async function saveCharacterSummary(cacheFile, revision, summary, generateChatName) {
+    const serialized = JSON.stringify({
+        revision,
+        generateChatName,
+        summary: { ...summary, chat: generateChatName ? undefined : summary.chat },
+    });
+    if (Buffer.byteLength(serialized) > maxCharacterSummaryBytes) return;
+
+    try {
+        await fsPromises.mkdir(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
+        await writeFileAtomic(cacheFile, serialized, { mode: 0o600 });
+    } catch (error) {
+        console.warn('Error while writing the character summary cache:', error);
+    }
+}
 
 /**
  * processCharacter - Process a given character, read its data and calculate its statistics.
@@ -402,28 +456,52 @@ const toShallow = (character) => {
  * @param  {import('../users.js').UserDirectoryList} directories User directories
  * @param  {object} options Options for the character processing
  * @param  {boolean} options.shallow If true, only return the core character's metadata
+ * @param  {boolean} [options.priority=false] Whether to prioritize the summary in the worker queue
  * @return {Promise<object>}     A Promise that resolves when the character processing is done.
  */
-const processCharacter = async (item, directories, { shallow }) => {
+const processCharacter = async (item, directories, { shallow, priority = false }) => {
     try {
         const imgFile = path.join(directories.characters, item);
-        const imgData = await readCharacterData(imgFile);
-        if (imgData === undefined) throw new Error('Failed to read character file');
+        const cacheSummary = shallow && useDiskCache && typeof globalThis.DATA_ROOT === 'string';
+        const stat = cacheSummary ? await fsPromises.stat(imgFile, { bigint: true }) : null;
+        const revision = stat && getSummaryRevision(stat);
+        const cacheFile = stat && path.join(diskCache.cachePath, getSummaryFileName(imgFile));
+        let character = cacheFile ? await readCharacterSummary(cacheFile, revision) : null;
 
-        let jsonObject = getCharaCardV2(JSON.parse(imgData), directories, false);
-        jsonObject.avatar = item;
-        const character = jsonObject;
-        character.json_data = imgData;
-        const charStat = fs.statSync(path.join(directories.characters, item));
-        character.date_added = charStat.ctimeMs;
-        character.create_date = jsonObject.create_date || new Date(Math.round(charStat.ctimeMs)).toISOString();
+        if (!character) {
+            const { ctimeMs } = await fsPromises.stat(imgFile);
+            let hadChatName;
+            if (shallow && useCharacterWorker) {
+                try {
+                    const result = await characterWorker({ file: imgFile, item, directories, ctimeMs }, priority);
+                    character = result.summary;
+                    hadChatName = result.hadChatName;
+                } catch (error) {
+                    if (!error.characterWorkerUnavailable) throw error;
+                }
+            }
+            if (!character) {
+                const imgData = shallow ? await parse(imgFile) : await readCharacterData(imgFile);
+                const source = JSON.parse(imgData);
+                hadChatName = source?.chat != null;
+                character = getCharaCardV2(source, directories, false);
+                character.avatar = item;
+                character.date_added = ctimeMs;
+                character.create_date ||= new Date(Math.round(ctimeMs)).toISOString();
+                character.data_size = calculateDataSize(character.data);
+                if (shallow) character = toShallow(character);
+                else character.json_data = imgData;
+            }
+            if (cacheFile && character.name && revision === getSummaryRevision(await fsPromises.stat(imgFile, { bigint: true }))) {
+                await saveCharacterSummary(cacheFile, revision, character, !hadChatName && character.chat != null);
+            }
+        }
         const chatsDirectory = path.join(directories.chats, item.replace('.png', ''));
 
-        const { chatSize, dateLastChat } = calculateChatSize(chatsDirectory);
+        const { chatSize, dateLastChat } = await calculateChatSize(chatsDirectory);
         character.chat_size = chatSize;
         character.date_last_chat = dateLastChat;
-        character.data_size = calculateDataSize(jsonObject?.data);
-        return shallow ? toShallow(character) : character;
+        return character;
     } catch (err) {
         console.error(`Could not process character: ${item}`);
 
@@ -442,284 +520,12 @@ const processCharacter = async (item, directories, { shallow }) => {
 };
 
 /**
- * Convert a character object to Spec V2 format.
- * @param {object} jsonObject Character object
- * @param {import('../users.js').UserDirectoryList} directories User directories
- * @param {boolean} hoistDate Will set the chat and create_date fields to the current date if they are missing
- * @returns {object} Character object in Spec V2 format
- */
-function getCharaCardV2(jsonObject, directories, hoistDate = true) {
-    if (jsonObject.spec === undefined) {
-        jsonObject = convertToV2(jsonObject, directories);
-
-        if (hoistDate && !jsonObject.create_date) {
-            jsonObject.create_date = new Date().toISOString();
-        }
-    } else {
-        jsonObject = readFromV2(jsonObject);
-    }
-    return jsonObject;
-}
-
-/**
- * Convert a character object to Spec V2 format.
- * @param {object} char Character object
- * @param {import('../users.js').UserDirectoryList} directories User directories
- * @returns {object} Character object in Spec V2 format
- */
-function convertToV2(char, directories) {
-    // Simulate incoming data from frontend form
-    const result = charaFormatData({
-        json_data: JSON.stringify(char),
-        ch_name: char.name,
-        description: char.description,
-        personality: char.personality,
-        scenario: char.scenario,
-        first_mes: char.first_mes,
-        mes_example: char.mes_example,
-        creator_notes: char.creatorcomment,
-        talkativeness: char.talkativeness,
-        fav: char.fav,
-        creator: char.creator,
-        tags: char.tags,
-        depth_prompt_prompt: char.depth_prompt_prompt,
-        depth_prompt_depth: char.depth_prompt_depth,
-        depth_prompt_role: char.depth_prompt_role,
-    }, directories);
-
-    result.chat = char.chat ?? `${char.name} - ${humanizedDateTime()}`;
-    result.create_date = char.create_date;
-
-    return result;
-}
-
-/**
  * Removes fields that are not meant to be shared.
  */
 function unsetPrivateFields(char) {
     _.set(char, 'fav', false);
     _.set(char, 'data.extensions.fav', false);
     _.unset(char, 'chat');
-}
-
-function readFromV2(char) {
-    if (_.isUndefined(char.data)) {
-        console.warn(`Char ${char.name} has Spec v2 data missing`);
-        return char;
-    }
-
-    // If 'json_data' was already saved, don't let it propagate
-    _.unset(char, 'json_data');
-
-    const fieldMappings = {
-        name: 'name',
-        description: 'description',
-        personality: 'personality',
-        scenario: 'scenario',
-        first_mes: 'first_mes',
-        mes_example: 'mes_example',
-        talkativeness: 'extensions.talkativeness',
-        fav: 'extensions.fav',
-        tags: 'tags',
-    };
-
-    _.forEach(fieldMappings, (v2Path, charField) => {
-        //console.info(`Migrating field: ${charField} from ${v2Path}`);
-        const v2Value = _.get(char.data, v2Path);
-        if (_.isUndefined(v2Value)) {
-            let defaultValue = undefined;
-
-            // Backfill default values for missing ST extension fields
-            if (v2Path === 'extensions.talkativeness') {
-                defaultValue = 0.5;
-            }
-
-            if (v2Path === 'extensions.fav') {
-                defaultValue = false;
-            }
-
-            if (!_.isUndefined(defaultValue)) {
-                //console.warn(`Spec v2 extension data missing for field: ${charField}, using default value: ${defaultValue}`);
-                char[charField] = defaultValue;
-            } else {
-                console.warn(`Char ${char.name} has Spec v2 data missing for unknown field: ${charField}`);
-                return;
-            }
-        }
-        if (!_.isUndefined(char[charField]) && !_.isUndefined(v2Value) && String(char[charField]) !== String(v2Value)) {
-            console.warn(`Char ${char.name} has Spec v2 data mismatch with Spec v1 for field: ${charField}`, char[charField], v2Value);
-        }
-        char[charField] = v2Value;
-    });
-
-    char.chat = char.chat ?? `${char.name} - ${humanizedDateTime()}`;
-
-    return char;
-}
-
-/**
- * Format character data to Spec V2 format.
- * @param {object} data Character data
- * @param {import('../users.js').UserDirectoryList} directories User directories
- * @returns
- */
-function charaFormatData(data, directories) {
-    // This is supposed to save all the foreign keys that ST doesn't care about
-    const char = tryParse(data.json_data) || {};
-
-    // Prevent erroneous 'json_data' recursive saving
-    _.unset(char, 'json_data');
-
-    // Checks if data.alternate_greetings is an array, a string, or neither, and acts accordingly. (expected to be an array of strings)
-    const getAlternateGreetings = data => {
-        if (Array.isArray(data.alternate_greetings)) return data.alternate_greetings;
-        if (typeof data.alternate_greetings === 'string') return [data.alternate_greetings];
-        return [];
-    };
-
-    // Spec V1 fields
-    _.set(char, 'name', data.ch_name);
-    _.set(char, 'description', data.description || '');
-    _.set(char, 'personality', data.personality || '');
-    _.set(char, 'scenario', data.scenario || '');
-    _.set(char, 'first_mes', data.first_mes || '');
-    _.set(char, 'mes_example', data.mes_example || '');
-
-    // Old ST extension fields (for backward compatibility, will be deprecated)
-    _.set(char, 'creatorcomment', data.creator_notes || '');
-    _.set(char, 'avatar', 'none');
-    _.set(char, 'chat', data.ch_name + ' - ' + humanizedDateTime());
-    _.set(char, 'talkativeness', data.talkativeness || 0.5);
-    _.set(char, 'fav', data.fav == 'true');
-    _.set(char, 'tags', typeof data.tags == 'string' ? (data.tags.split(',').map(x => x.trim()).filter(x => x)) : data.tags || []);
-
-    // Spec V2 fields
-    _.set(char, 'spec', 'chara_card_v2');
-    _.set(char, 'spec_version', '2.0');
-    _.set(char, 'data.name', data.ch_name);
-    _.set(char, 'data.description', data.description || '');
-    _.set(char, 'data.personality', data.personality || '');
-    _.set(char, 'data.scenario', data.scenario || '');
-    _.set(char, 'data.first_mes', data.first_mes || '');
-    _.set(char, 'data.mes_example', data.mes_example || '');
-
-    // New V2 fields
-    _.set(char, 'data.creator_notes', data.creator_notes || '');
-    _.set(char, 'data.system_prompt', data.system_prompt || '');
-    _.set(char, 'data.post_history_instructions', data.post_history_instructions || '');
-    _.set(char, 'data.tags', typeof data.tags == 'string' ? (data.tags.split(',').map(x => x.trim()).filter(x => x)) : data.tags || []);
-    _.set(char, 'data.creator', data.creator || '');
-    _.set(char, 'data.character_version', data.character_version || '');
-    _.set(char, 'data.alternate_greetings', getAlternateGreetings(data));
-
-    // ST extension fields to V2 object
-    _.set(char, 'data.extensions.talkativeness', data.talkativeness || 0.5);
-    _.set(char, 'data.extensions.fav', data.fav == 'true');
-    _.set(char, 'data.extensions.world', data.world || '');
-
-    // Spec extension: depth prompt
-    const depth_default = 4;
-    const role_default = 'system';
-    const depth_value = !isNaN(Number(data.depth_prompt_depth)) ? Number(data.depth_prompt_depth) : depth_default;
-    const role_value = data.depth_prompt_role ?? role_default;
-    _.set(char, 'data.extensions.depth_prompt.prompt', data.depth_prompt_prompt ?? '');
-    _.set(char, 'data.extensions.depth_prompt.depth', depth_value);
-    _.set(char, 'data.extensions.depth_prompt.role', role_value);
-
-    if (data.world) {
-        try {
-            const file = readWorldInfoFile(directories, data.world, false);
-
-            // File was imported - save it to the character book
-            if (file && file.originalData) {
-                _.set(char, 'data.character_book', file.originalData);
-            }
-
-            // File was not imported - convert the world info to the character book
-            if (file && file.entries) {
-                _.set(char, 'data.character_book', convertWorldInfoToCharacterBook(data.world, file.entries));
-            }
-        } catch {
-            console.warn(`Failed to read world info file: ${data.world}. Character book will not be available.`);
-        }
-    }
-
-    if (data.extensions) {
-        try {
-            const extensions = JSON.parse(data.extensions);
-            // Deep merge the extensions object
-            _.set(char, 'data.extensions', deepMerge(char.data.extensions, extensions));
-        } catch {
-            console.warn(`Failed to parse extensions JSON: ${data.extensions}`);
-        }
-    }
-
-    return char;
-}
-
-/**
- * @param {string} name Name of World Info file
- * @param {object} entries Entries object
- */
-function convertWorldInfoToCharacterBook(name, entries) {
-    /** @type {{ entries: object[]; name: string }} */
-    const result = { entries: [], name };
-
-    for (const index in entries) {
-        const entry = entries[index];
-
-        const originalEntry = {
-            id: entry.uid,
-            keys: entry.key,
-            secondary_keys: entry.keysecondary,
-            comment: entry.comment,
-            content: entry.content,
-            constant: entry.constant,
-            selective: entry.selective,
-            insertion_order: entry.order,
-            enabled: !entry.disable,
-            position: entry.position == 0 ? 'before_char' : 'after_char',
-            use_regex: true, // ST keys are always regex
-            extensions: {
-                ...entry.extensions,
-                position: entry.position,
-                exclude_recursion: entry.excludeRecursion,
-                display_index: entry.displayIndex,
-                probability: entry.probability ?? null,
-                useProbability: entry.useProbability ?? false,
-                depth: entry.depth ?? 4,
-                selectiveLogic: entry.selectiveLogic ?? 0,
-                outlet_name: entry.outletName ?? '',
-                group: entry.group ?? '',
-                group_override: entry.groupOverride ?? false,
-                group_weight: entry.groupWeight ?? null,
-                prevent_recursion: entry.preventRecursion ?? false,
-                delay_until_recursion: entry.delayUntilRecursion ?? false,
-                scan_depth: entry.scanDepth ?? null,
-                match_whole_words: entry.matchWholeWords ?? null,
-                use_group_scoring: entry.useGroupScoring ?? false,
-                case_sensitive: entry.caseSensitive ?? null,
-                automation_id: entry.automationId ?? '',
-                role: entry.role ?? 0,
-                vectorized: entry.vectorized ?? false,
-                sticky: entry.sticky ?? null,
-                cooldown: entry.cooldown ?? null,
-                delay: entry.delay ?? null,
-                match_persona_description: entry.matchPersonaDescription ?? false,
-                match_character_description: entry.matchCharacterDescription ?? false,
-                match_character_personality: entry.matchCharacterPersonality ?? false,
-                match_character_depth_prompt: entry.matchCharacterDepthPrompt ?? false,
-                match_scenario: entry.matchScenario ?? false,
-                match_creator_notes: entry.matchCreatorNotes ?? false,
-                triggers: entry.triggers ?? [],
-                ignore_budget: entry.ignoreBudget ?? false,
-            },
-        };
-
-        result.entries.push(originalEntry);
-    }
-
-    return result;
 }
 
 /**
@@ -1495,10 +1301,6 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  *
  * This endpoint is responsible for reading character files from the `charactersPath` directory,
  * parsing character data, calculating stats for each character and responding with the data.
- * Stats are calculated only on the first run, on subsequent runs the stats are fetched from
- * the `charStats` variable.
- * The stats are calculated by the `calculateStats` function.
- * The characters are processed by the `processCharacter` function.
  *
  * @param  {import("express").Request} request The HTTP request object.
  * @param  {import("express").Response} response The HTTP response object.
@@ -1506,10 +1308,18 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  */
 router.post('/all', async function (request, response) {
     try {
-        const files = fs.readdirSync(request.user.directories.characters);
-        const pngFiles = files.filter(file => file.endsWith('.png'));
-        const processingPromises = pngFiles.map(file => processCharacter(file, request.user.directories, { shallow: useShallowCharacters }));
-        const data = (await Promise.all(processingPromises)).filter(c => c.name);
+        const files = await fsPromises.readdir(request.user.directories.characters);
+        const priority = enableCharacterBootstrap && Array.isArray(request.body?.priorityAvatars);
+        const selected = priority ? new Set(request.body.priorityAvatars) : null;
+        const excluded = enableCharacterBootstrap && Array.isArray(request.body?.excludeAvatars)
+            ? new Set(request.body.excludeAvatars)
+            : null;
+        const pngFiles = files.filter(file => file.endsWith('.png') && (!selected || selected.has(file)) && !excluded?.has(file));
+        const characters = await mapWithConcurrency(pngFiles, file => response.destroyed
+            ? null
+            : processCharacter(file, request.user.directories, { shallow: useShallowCharacters, priority }), characterListConcurrency);
+        if (response.destroyed) return;
+        const data = characters.filter(c => c?.name);
         return response.send(data);
     } catch (err) {
         console.error(err);

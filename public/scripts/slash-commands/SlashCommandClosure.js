@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { substituteParams } from '../../script.js';
 import { power_user } from '../power-user.js';
 import { delay, escapeRegex, uuidv4 } from '../utils.js';
@@ -435,7 +436,20 @@ export class SlashCommandClosure {
                     this.debugController.isStepping = false || this.debugController.isSteppingInto;
                 }
                 try {
-                    this.scope.pipe = await executor.command.callback(args, value ?? '');
+                    const tavernSprintSlashBarrierCatalog = globalThis.__tavernSprintPresetCatalog;
+                    if (tavernSprintSlashBarrierCatalog) {
+                        tavernSprintSlashBarrierCatalog.assertActive();
+                        await tavernSprintSlashBarrierCatalog.barrier();
+                        tavernSprintSlashBarrierCatalog.assertActive();
+                    }
+                    const tavernSprintCommandResult = await executor.command.callback(args, value ?? '');
+                    tavernSprintSlashBarrierCatalog?.assertActive();
+                    this.scope.pipe = tavernSprintCommandResult;
+                    if (tavernSprintSlashBarrierCatalog) {
+                        tavernSprintSlashBarrierCatalog.assertActive();
+                        await tavernSprintSlashBarrierCatalog.barrier();
+                        tavernSprintSlashBarrierCatalog.assertActive();
+                    }
                 } catch (ex) {
                     throw new SlashCommandExecutionError(ex, ex.message, executor.name, executor.start, executor.end, this.fullText.slice(executor.start, executor.end), this.fullText);
                 }

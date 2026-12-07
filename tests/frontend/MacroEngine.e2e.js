@@ -197,6 +197,19 @@ test.describe('MacroEngine', () => {
     });
 
     test.describe('Legacy compatibility', () => {
+        test('processes multi-megabyte plain text and legacy trim without overflowing the stack', async ({ page }) => {
+            const result = await page.evaluate(async () => {
+                const { MacroLexer } = await import('./scripts/macros/engine/MacroLexer.js');
+                const longText = '文'.repeat(4 * 1024 * 1024);
+                const source = longText + '{{trim}}';
+                const { tokens, errors } = MacroLexer.tokenize(source);
+                return { firstTokenLength: tokens[0].image.length, tokenCount: tokens.length, errors: errors.length };
+            });
+            expect(result).toEqual({ firstTokenLength: 4 * 1024 * 1024, tokenCount: 4, errors: 0 });
+            const input = 'A' + '\r\n'.repeat(1024 * 1024) + '{{trim}}' + '\n'.repeat(1024 * 1024) + 'B';
+            expect(await evaluateWithEngine(page, input)).toBe('AB');
+        });
+
         test('should strip trim macro and surrounding newlines (legacy behavior)', async ({ page }) => {
             const input = 'foo\n\n{{trim}}\n\nbar';
             const output = await evaluateWithEngine(page, input);

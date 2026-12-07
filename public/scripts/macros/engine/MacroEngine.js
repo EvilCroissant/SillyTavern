@@ -33,6 +33,33 @@ import { ELSE_MARKER } from '../definitions/core-macros.js';
 let instance;
 export { instance as MacroEngine };
 
+/** @param {string} text */
+function trimLegacyMacroLines(text) {
+    const markers = /{{trim}}/gi;
+    const parts = [];
+    let cursor = 0;
+    for (let match = markers.exec(text); match; match = markers.exec(text)) {
+        let start = match.index;
+        while (start > cursor && text.charCodeAt(start - 1) === 10) {
+            start--;
+            if (start > cursor && text.charCodeAt(start - 1) === 13) start--;
+        }
+
+        let end = markers.lastIndex;
+        while (end < text.length) {
+            if (text.charCodeAt(end) === 10) end++;
+            else if (text.charCodeAt(end) === 13 && text.charCodeAt(end + 1) === 10) end += 2;
+            else break;
+        }
+        parts.push(text.slice(cursor, start));
+        cursor = end;
+        markers.lastIndex = end;
+    }
+    if (parts.length === 0) return text;
+    parts.push(text.slice(cursor));
+    return parts.join('');
+}
+
 class MacroEngine {
     /** @type {MacroEngine} */ static #instance;
     /** @type {MacroEngine} */ static get instance() { return MacroEngine.#instance ?? (MacroEngine.#instance = new MacroEngine()); }
@@ -311,7 +338,7 @@ class MacroEngine {
         // To treat {{trim}} as it was before, we won't process it by the engine itself,
         // but doing a regex replace on {{trim}} and the surrounding area, after all other macros have been processed.
         this.addPostProcessor(
-            text => text.replace(/(?:\r?\n)*{{trim}}(?:\r?\n)*/gi, ''),
+            trimLegacyMacroLines,
             { priority: 20, source: 'core:legacy-trim' },
         );
 

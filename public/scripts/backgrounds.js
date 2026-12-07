@@ -706,11 +706,14 @@ function renderChatBackgrounds(backgrounds) {
 }
 
 export async function getBackgrounds() {
-    const response = await fetch('/api/backgrounds/all', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
+    const [response, folders] = await Promise.all([
+        fetch('/api/backgrounds/all', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({}),
+        }),
+        fetchFolders(),
+    ]);
     if (response.ok) {
         const { images, config } = await response.json();
         Object.assign(THUMBNAIL_CONFIG, config);
@@ -723,7 +726,7 @@ export async function getBackgrounds() {
         }
 
         // Load folders first so getFilteredImages() works correctly in folder view
-        await loadFolders();
+        await loadFolders(folders);
 
         await preloadImageMetadata();
 
@@ -761,44 +764,52 @@ async function preloadImageMetadata() {
 /**
  * Loads folder data from the server (separate from image loading).
  */
-async function loadFolders() {
+async function fetchFolders() {
     try {
         const response = await fetch('/api/backgrounds/folders', {
             method: 'POST',
             headers: getRequestHeaders(),
             body: JSON.stringify({}),
         });
-        if (response.ok) {
-            const data = await response.json();
-            folderList = data.folders || [];
-            imageFolderMap = data.imageFolderMap || {};
+        if (response.ok) return await response.json();
+    } catch (error) {
+        console.error('Error loading folders:', error);
+    }
+    return null;
+}
 
-            // Auto-assign thumbnail for folders that don't have one, then persist
-            const allImages = cachedSystemBackgrounds.map(img => img.filename);
-            /** @type {{id: string, thumbnailFile: string}[]} */
-            const thumbnailUpdates = [];
-            for (const folder of folderList) {
-                if (!folder.thumbnailFile) {
-                    const firstImage = allImages.find(img => {
-                        const fids = imageFolderMap[img];
-                        return fids && fids.includes(folder.id);
-                    });
-                    if (firstImage) {
-                        folder.thumbnailFile = firstImage;
-                        thumbnailUpdates.push({ id: folder.id, thumbnailFile: firstImage });
-                    }
+/** @param {{folders?: typeof folderList, imageFolderMap?: typeof imageFolderMap}|null} data */
+async function loadFolders(data) {
+    if (!data) return;
+    try {
+        folderList = data.folders || [];
+        imageFolderMap = data.imageFolderMap || {};
+
+        // Auto-assign thumbnail for folders that don't have one, then persist
+        const allImages = cachedSystemBackgrounds.map(img => img.filename);
+        /** @type {{id: string, thumbnailFile: string}[]} */
+        const thumbnailUpdates = [];
+        for (const folder of folderList) {
+            if (!folder.thumbnailFile) {
+                const firstImage = allImages.find(img => {
+                    const fids = imageFolderMap[img];
+                    return fids && fids.includes(folder.id);
+                });
+                if (firstImage) {
+                    folder.thumbnailFile = firstImage;
+                    thumbnailUpdates.push({ id: folder.id, thumbnailFile: firstImage });
                 }
             }
-            if (thumbnailUpdates.length > 0) {
-                await fetch('/api/image-metadata/folders/set-thumbnails', {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: JSON.stringify({ updates: thumbnailUpdates }),
-                }).catch(err => console.debug('Auto-thumbnail save failed:', err));
-            }
-
-            renderFolderGrid();
         }
+        if (thumbnailUpdates.length > 0) {
+            await fetch('/api/image-metadata/folders/set-thumbnails', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ updates: thumbnailUpdates }),
+            }).catch(err => console.debug('Auto-thumbnail save failed:', err));
+        }
+
+        renderFolderGrid();
     } catch (error) {
         console.error('Error loading folders:', error);
     }

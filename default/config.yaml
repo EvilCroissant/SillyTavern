@@ -250,9 +250,21 @@ performance:
   # Enables lazy loading of character cards. Improves performances with large card libraries.
   # May have compatibility issues with some extensions.
   lazyLoadCharacters: false
+  # Restore the last chat while the rest of the shallow character catalog loads.
+  characterCatalogStartup: false
+  # Move character PNG parsing and projection to a background worker.
+  characterSummaryWorker: true
+  # Load preset bodies when needed. Keep disabled for extensions that read preset bodies synchronously.
+  lazyLoadPresets: false
+  # Load quick reply messages when needed. Keep disabled for extensions that read all messages synchronously.
+  lazyLoadQuickReplies: false
+  # Cache extension resources in the browser and revalidate changed files.
+  cacheExtensionAssets: true
+  # Reclaim iframe event registrations for supported TavernHelper builds.
+  tavernHelperEventCleanup: true
   # The maximum amount of memory that parsed character cards can use. Set to 0 to disable memory caching.
   memoryCacheCapacity: '100mb'
-  # Enables disk caching for character cards. Improves performances with large card libraries.
+  # Enables disk caching for character cards and for character list summaries in lazy loading mode.
   useDiskCache: true
   # Configures gzip compression for client requests with large payloads (e.g. settings or chat saves).
   requestCompression:

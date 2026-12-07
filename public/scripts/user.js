@@ -859,10 +859,14 @@ async function openAdminPanel() {
  * @returns {Promise<void>}
  */
 async function logout() {
-    await fetch('/api/users/logout', {
+    const response = await fetch('/api/users/logout', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),
     });
+    if (response.ok) {
+        globalThis.__tavernSprintPresetCatalog?.dispose();
+        globalThis.__tavernSprintQuickReplyLifecycle?.dispose();
+    }
 
     // On an explicit logout stop auto login
     // to allow user to change username even

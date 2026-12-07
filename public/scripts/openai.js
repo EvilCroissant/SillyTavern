@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 /*
 * CODE FOR OPENAI SUPPORT
 * By CncAnon (@CncAnon1)
@@ -4331,7 +4332,7 @@ function loadOpenAISettings(data, settings) {
     openai_setting_names = data.openai_setting_names;
     openai_settings = data.openai_settings;
     openai_settings.forEach(function (item, i) {
-        openai_settings[i] = JSON.parse(item);
+        openai_settings[i] = data.lazyPresets ? item : JSON.parse(item);
     });
 
     $('#settings_preset_openai').empty();
@@ -4625,7 +4626,10 @@ export function getChatCompletionPreset(settings = oai_settings) {
  * @returns {Promise<void>}
  */
 async function saveOpenAIPreset(name, settings, triggerUi = true) {
+    const tavernSprintCatalog = globalThis.__tavernSprintPresetCatalog;
+    tavernSprintCatalog?.assertActive();
     const presetBody = getChatCompletionPreset(settings);
+    tavernSprintCatalog?.assertActive();
     const savePresetSettings = await fetch('/api/presets/save', {
         method: 'POST',
         headers: getRequestHeaders(),
@@ -4638,15 +4642,24 @@ async function saveOpenAIPreset(name, settings, triggerUi = true) {
 
     if (savePresetSettings.ok) {
         const data = await savePresetSettings.json();
+        tavernSprintCatalog?.assertActive();
 
         if (Object.keys(openai_setting_names).includes(data.name)) {
             oai_settings.preset_settings_openai = data.name;
             const value = openai_setting_names[data.name];
+            const tavernSprintSaveOpenaiCatalog = tavernSprintCatalog;
+            if (tavernSprintSaveOpenaiCatalog) {
+                tavernSprintSaveOpenaiCatalog.assertActive();
+                await tavernSprintSaveOpenaiCatalog.hydrate(openai_settings[value], openai_settings);
+                tavernSprintSaveOpenaiCatalog.assertActive();
+            }
             Object.assign(openai_settings[value], presetBody);
+            globalThis.__tavernSprintPresetCatalog?.recordSaved({ apiId: 'openai', name: data.name, preset: presetBody });
             $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
             if (triggerUi) $('#settings_preset_openai').trigger('change');
         } else {
             openai_settings.push(presetBody);
+            globalThis.__tavernSprintPresetCatalog?.track(presetBody, openai_settings, 'openai', data.name);
             openai_setting_names[data.name] = openai_settings.length - 1;
             const option = document.createElement('option');
             option.selected = true;
@@ -4793,6 +4806,8 @@ function onLogitBiasPresetImportClick() {
 }
 
 async function onPresetImportFileChange(e) {
+    const tavernSprintCatalog = globalThis.__tavernSprintPresetCatalog;
+    tavernSprintCatalog?.assertActive();
     const file = e.target.files[0];
 
     if (!file) {
@@ -4841,6 +4856,7 @@ async function onPresetImportFileChange(e) {
 
     await eventSource.emit(event_types.OAI_PRESET_IMPORT_READY, { data: presetBody, presetName: name });
 
+    tavernSprintCatalog?.assertActive();
     const savePresetSettings = await fetch('/api/presets/save', {
         method: 'POST',
         headers: getRequestHeaders(),
@@ -4857,15 +4873,25 @@ async function onPresetImportFileChange(e) {
     }
 
     const data = await savePresetSettings.json();
+    tavernSprintCatalog?.assertActive();
 
     if (Object.keys(openai_setting_names).includes(data.name)) {
         oai_settings.preset_settings_openai = data.name;
         const value = openai_setting_names[data.name];
+
+        const tavernSprintImportOpenaiCatalog = tavernSprintCatalog;
+        if (tavernSprintImportOpenaiCatalog) {
+            tavernSprintImportOpenaiCatalog.assertActive();
+            await tavernSprintImportOpenaiCatalog.hydrate(openai_settings[value], openai_settings);
+            tavernSprintImportOpenaiCatalog.assertActive();
+        }
         Object.assign(openai_settings[value], presetBody);
+        globalThis.__tavernSprintPresetCatalog?.recordSaved({ apiId: 'openai', name: data.name, preset: presetBody });
         $(`#settings_preset_openai option[value="${value}"]`).prop('selected', true);
         $('#settings_preset_openai').trigger('change');
     } else {
         openai_settings.push(presetBody);
+        globalThis.__tavernSprintPresetCatalog?.track(presetBody, openai_settings, 'openai', data.name);
         openai_setting_names[data.name] = openai_settings.length - 1;
         const option = document.createElement('option');
         option.selected = true;
@@ -4876,6 +4902,19 @@ async function onPresetImportFileChange(e) {
 }
 
 async function onExportPresetClick() {
+    const tavernSprintCatalog = globalThis.__tavernSprintPresetCatalog;
+    tavernSprintCatalog?.assertActive();
+    const tavernSprintExportOpenaiCatalog = tavernSprintCatalog;
+    if (tavernSprintExportOpenaiCatalog) {
+        tavernSprintExportOpenaiCatalog.assertActive();
+        await tavernSprintExportOpenaiCatalog.wait('openai');
+        tavernSprintExportOpenaiCatalog.assertActive();
+    }
+    if (tavernSprintExportOpenaiCatalog) {
+        tavernSprintExportOpenaiCatalog.assertActive();
+        await tavernSprintExportOpenaiCatalog.hydrate(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]], openai_settings);
+        tavernSprintExportOpenaiCatalog.assertActive();
+    }
     if (!oai_settings.preset_settings_openai) {
         toastr.error(t`No preset selected`);
         return;
@@ -4914,6 +4953,7 @@ async function onExportPresetClick() {
     }
 
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
+    tavernSprintCatalog?.assertActive();
     const presetJsonString = JSON.stringify(preset, null, 4);
     const presetFileName = `${oai_settings.preset_settings_openai}.json`;
     download(presetJsonString, presetFileName, 'application/json');
@@ -4972,12 +5012,16 @@ function onLogitBiasPresetExportClick() {
 }
 
 async function onDeletePresetClick() {
+    const tavernSprintCatalog = globalThis.__tavernSprintPresetCatalog;
+    tavernSprintCatalog?.assertActive();
     const confirm = await callGenericPopup(t`Delete the preset? This action is irreversible and your current settings will be overwritten.`, POPUP_TYPE.CONFIRM);
 
     if (!confirm) {
         return;
     }
 
+    if (tavernSprintCatalog) await tavernSprintCatalog.wait('openai');
+    tavernSprintCatalog?.assertActive();
     const nameToDelete = oai_settings.preset_settings_openai;
     const value = openai_setting_names[oai_settings.preset_settings_openai];
     $(`#settings_preset_openai option[value="${value}"]`).remove();
@@ -4997,6 +5041,7 @@ async function onDeletePresetClick() {
         body: JSON.stringify({ apiId: 'openai', name: nameToDelete }),
     });
 
+    tavernSprintCatalog?.assertActive();
     if (!response.ok) {
         toastr.warning(t`Preset was not deleted from server`);
     } else {
@@ -5047,12 +5092,19 @@ export function getPresetApplicationPromise() {
 
 // Load OpenAI preset settings
 function onSettingsPresetChange() {
+    const catalog = globalThis.__tavernSprintPresetCatalog;
+    const name = $('#settings_preset_openai').find(':selected').text();
+    presetApplicationPromise = catalog
+        ? catalog.select('openai', openai_settings[openai_setting_names[name]], openai_settings, (body, applied) => applyOpenAIPreset(name, body, catalog, applied))
+        : applyOpenAIPreset(name, openai_settings[openai_setting_names[name]]);
+    return presetApplicationPromise;
+}
+
+function applyOpenAIPreset(presetName, body, catalog, applied) {
+    const token = catalog?.token('openai');
     const presetNameBefore = oai_settings.preset_settings_openai;
-
-    const presetName = $('#settings_preset_openai').find(':selected').text();
-    oai_settings.preset_settings_openai = presetName;
-
-    const preset = structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
+    if (!catalog) oai_settings.preset_settings_openai = presetName;
+    const preset = structuredClone(body);
 
     migrateChatCompletionSettings(preset);
 
@@ -5060,7 +5112,7 @@ function onSettingsPresetChange() {
     const updateCheckbox = (selector, value) => $(selector).prop('checked', value).trigger('input', { source: 'preset' });
 
     // Allow subscribers to alter the preset before applying deltas
-    presetApplicationPromise = eventSource.emit(event_types.OAI_PRESET_CHANGED_BEFORE, {
+    return eventSource.emit(event_types.OAI_PRESET_CHANGED_BEFORE, {
         preset: preset,
         presetName: presetName,
         settingsToUpdate: settingsToUpdate,
@@ -5068,6 +5120,8 @@ function onSettingsPresetChange() {
         savePreset: saveOpenAIPreset,
         presetNameBefore: presetNameBefore,
     }).finally(async () => {
+        if (catalog && !catalog.isCurrent('openai', token)) return;
+        oai_settings.preset_settings_openai = presetName;
         const replacingConnection = oai_settings.bind_preset_to_connection && CUSTOM_CONNECTION_FIELDS.some(field => preset[field] !== undefined && preset[field] !== oai_settings[field]);
         const ownsTransition = !customConnectionTransition;
         const oldProviderId = oai_settings.custom_provider_state?.active?.provider?.id ?? null;
@@ -5117,6 +5171,7 @@ function onSettingsPresetChange() {
         $('#openai_logit_bias_preset').trigger('change');
 
         saveSettingsDebounced();
+        applied?.();
         await eventSource.emit(event_types.OAI_PRESET_CHANGED_AFTER);
         await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'openai', name: presetName });
     });
@@ -6062,6 +6117,12 @@ async function onModelChange() {
 }
 
 async function onNewPresetClick() {
+    const tavernSprintOpenaiNewWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+    if (tavernSprintOpenaiNewWaitCatalog) {
+        tavernSprintOpenaiNewWaitCatalog.assertActive();
+        await tavernSprintOpenaiNewWaitCatalog.wait('openai');
+        tavernSprintOpenaiNewWaitCatalog.assertActive();
+    }
     const name = await Popup.show.input(t`Preset name:`, t`Hint: Use a character/group name to bind preset to a specific chat.`, oai_settings.preset_settings_openai);
 
     if (!name) {
@@ -7345,6 +7406,12 @@ export function initOpenAI() {
     });
 
     $('#update_oai_preset').on('click', async function () {
+        const tavernSprintOpenaiUpdateWaitCatalog = globalThis.__tavernSprintPresetCatalog;
+        if (tavernSprintOpenaiUpdateWaitCatalog) {
+            tavernSprintOpenaiUpdateWaitCatalog.assertActive();
+            await tavernSprintOpenaiUpdateWaitCatalog.wait('openai');
+            tavernSprintOpenaiUpdateWaitCatalog.assertActive();
+        }
         const name = oai_settings.preset_settings_openai;
         await saveOpenAIPreset(name, oai_settings, false);
         toastr.success(t`Preset updated`);

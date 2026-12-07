@@ -23,6 +23,7 @@ import { getContentOfType } from './endpoints/content-manager.js';
 import { serverDirectory } from './server-directory.js';
 import { filterValidIpPatterns, getIpFromRequest } from './express-common.js';
 import { extensionsEnabledFeatureGuard } from './endpoints/extensions.js';
+import { cacheExtensionAssets, serveHelperEntry, setPrivateExtensionHeaders } from './extension-assets.js';
 
 export const KEY_PREFIX = 'user:';
 const AVATAR_PREFIX = 'avatar:';
@@ -1104,7 +1105,11 @@ function createExtensionsRouteHandler(directoryFn) {
             }
             const existsLocal = fs.existsSync(localPath);
             if (existsLocal) {
-                return res.sendFile(filePath, { root: directory });
+                if (await serveHelperEntry(res, directory, filePath, 'private')) return;
+                if (!cacheExtensionAssets) return res.sendFile(filePath, { root: directory });
+                const stat = await fs.promises.stat(localPath, { bigint: true });
+                setPrivateExtensionHeaders(res, localPath, stat);
+                return res.sendFile(filePath, { root: directory, lastModified: false });
             }
 
             const globalPath = path.join(PUBLIC_DIRECTORIES.globalExtensions, filePath);

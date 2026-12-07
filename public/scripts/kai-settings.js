@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import {
     getRequestHeaders,
     saveSettingsDebounced,
@@ -98,7 +99,7 @@ export function loadKoboldSettings(data, preset, settings) {
     koboldai_setting_names = data.koboldai_setting_names;
     koboldai_settings = data.koboldai_settings;
     koboldai_settings.forEach(function (item, i, arr) {
-        koboldai_settings[i] = JSON.parse(item);
+        koboldai_settings[i] = data.lazyPresets ? item : JSON.parse(item);
     });
 
     $('#settings_preset').empty();
@@ -508,28 +509,35 @@ export function initKoboldSettings() {
         saveSettingsDebounced();
     });
 
-    $('#settings_preset').on('change', async function () {
-        if ($('#settings_preset').find(':selected').val() != 'gui') {
-            kai_settings.preset_settings = $('#settings_preset').find(':selected').text();
-            const preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-            loadKoboldSettingsFromPreset(preset);
-            setGenerationParamsFromPreset(preset);
-            $('#kobold_api-settings').find('input').prop('disabled', false);
-            $('#kobold_api-settings').css('opacity', 1.0);
-            $('#kobold_order')
-                .css('opacity', 1)
-                .sortable('enable');
-        } else {
-            kai_settings.preset_settings = 'gui';
+    $('#settings_preset').on('change', function () {
+        const apply = async (_body, applied) => {
+            const token = catalog?.token('koboldai');
+            if ($('#settings_preset').find(':selected').val() != 'gui') {
+                kai_settings.preset_settings = $('#settings_preset').find(':selected').text();
+                const preset = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
+                loadKoboldSettingsFromPreset(preset);
+                setGenerationParamsFromPreset(preset);
+                $('#kobold_api-settings').find('input').prop('disabled', false);
+                $('#kobold_api-settings').css('opacity', 1.0);
+                $('#kobold_order')
+                    .css('opacity', 1)
+                    .sortable('enable');
+            } else {
+                kai_settings.preset_settings = 'gui';
 
-            $('#kobold_api-settings').find('input').prop('disabled', true);
-            $('#kobold_api-settings').css('opacity', 0.5);
+                $('#kobold_api-settings').find('input').prop('disabled', true);
+                $('#kobold_api-settings').css('opacity', 0.5);
 
-            $('#kobold_order')
-                .css('opacity', 0.5)
-                .sortable('disable');
-        }
-        saveSettingsDebounced();
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+                $('#kobold_order')
+                    .css('opacity', 0.5)
+                    .sortable('disable');
+            }
+            saveSettingsDebounced();
+            if (catalog && !catalog.isCurrent('koboldai', token)) return;
+            applied?.();
+            await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'kobold', name: kai_settings.preset_settings });
+        };
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        return catalog ? catalog.select('koboldai', koboldai_settings[koboldai_setting_names[$('#settings_preset').find(':selected').text()]], koboldai_settings, apply) : apply();
     });
 }

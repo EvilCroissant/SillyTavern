@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { warn } from '../index.js';
 import { QuickReply } from './QuickReply.js';
 import { QuickReplySettings } from './QuickReplySettings.js';
@@ -22,6 +23,7 @@ export class AutoExecuteHandler {
         for (const qr of qrList) {
             this.preventAutoExecuteStack.push(qr.preventAutoExecute);
             try {
+                globalThis.__tavernSprintQuickReplyLifecycle?.check();
                 await qr.execute({ isAutoExecute: true });
             } catch (ex) {
                 warn(ex);

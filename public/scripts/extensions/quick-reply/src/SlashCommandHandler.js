@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { SlashCommandAbortController } from '../../../slash-commands/SlashCommandAbortController.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
@@ -44,14 +45,14 @@ export class SlashCommandHandler {
             /** All QRs inside a set, utilizing the "set" named argument */
             qrEntries: (executor) => QuickReplySet.get(String(executor.namedArgumentList.find(x => x.name == 'set')?.value))?.qrList.map(qr => {
                 const icons = getExecutionIcons(qr);
-                const message = `${qr.automationId ? `[${qr.automationId}]` : ''}${icons ? `[auto: ${icons}]` : ''} ${qr.title || qr.message}`.trim();
+                const message = `${qr.automationId ? `[${qr.automationId}]` : ''}${icons ? `[auto: ${icons}]` : ''} ${(globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(qr) : qr.title || qr.message)}`.trim();
                 return new SlashCommandEnumValue(qr.label, message, enumTypes.enum, enumIcons.qr);
             }) ?? [],
 
             /** All QRs inside a set, utilizing the "set" named argument, returns the QR's ID */
             qrIds: (executor) => QuickReplySet.get(String(executor.namedArgumentList.find(x => x.name == 'set')?.value))?.qrList.map(qr => {
                 const icons = getExecutionIcons(qr);
-                const message = `${qr.automationId ? `[${qr.automationId}]` : ''}${icons ? `[auto: ${icons}]` : ''} ${qr.title || qr.message}`.trim();
+                const message = `${qr.automationId ? `[${qr.automationId}]` : ''}${icons ? `[auto: ${icons}]` : ''} ${(globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(qr) : qr.title || qr.message)}`.trim();
                 return new SlashCommandEnumValue(qr.label, message, enumTypes.enum, enumIcons.qr, null, () => qr.id.toString(), true);
             }) ?? [],
 
@@ -66,9 +67,9 @@ export class SlashCommandHandler {
                     .map(set => set.qrList.map(qr => ({ set, qr }))).flat();
 
                 return [
-                    ...globalQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `[global] ${x.qr.title || x.qr.message}`, enumTypes.name, enumIcons.qr)),
-                    ...chatQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `[chat] ${x.qr.title || x.qr.message}`, enumTypes.enum, enumIcons.qr)),
-                    ...otherQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `${x.qr.title || x.qr.message}`, enumTypes.qr, enumIcons.qr)),
+                    ...globalQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `[global] ${(globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(x.qr) : x.qr.title || x.qr.message)}`, enumTypes.name, enumIcons.qr)),
+                    ...chatQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `[chat] ${(globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(x.qr) : x.qr.title || x.qr.message)}`, enumTypes.enum, enumIcons.qr)),
+                    ...otherQrs.map(x => new SlashCommandEnumValue(`${x.set.name}.${x.qr.label}`, `${(globalThis.__tavernSprintQuickReplies ? globalThis.__tavernSprintQuickReplies.preview(x.qr) : x.qr.title || x.qr.message)}`, enumTypes.qr, enumIcons.qr)),
                 ];
             },
         };
@@ -280,8 +281,8 @@ export class SlashCommandHandler {
 
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-create',
             callback: (args, message) => {
-                this.createQuickReply(args, message);
-                return '';
+                const pending = this.createQuickReply(args, message);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             namedArgumentList: qrArgs,
             unnamedArgumentList: [
@@ -344,8 +345,8 @@ export class SlashCommandHandler {
         }));
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-update',
             callback: (args, message) => {
-                this.updateQuickReply(args, message);
-                return '';
+                const pending = this.updateQuickReply(args, message);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             returns: 'updated quick reply',
             namedArgumentList: [...qrUpdateArgs, ...qrArgs.map(it => {
@@ -375,8 +376,8 @@ export class SlashCommandHandler {
         }));
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-delete',
             callback: (args, name) => {
-                this.deleteQuickReply(args, name);
-                return '';
+                const pending = this.deleteQuickReply(args, name);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             namedArgumentList: [
                 SlashCommandNamedArgument.fromProps({
@@ -410,8 +411,8 @@ export class SlashCommandHandler {
         }));
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-contextadd',
             callback: (args, name) => {
-                this.createContextItem(args, name);
-                return '';
+                const pending = this.createContextItem(args, name);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             namedArgumentList: [
                 SlashCommandNamedArgument.fromProps({
@@ -469,8 +470,8 @@ export class SlashCommandHandler {
         }));
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-contextdel',
             callback: (args, name) => {
-                this.deleteContextItem(args, name);
-                return '';
+                const pending = this.deleteContextItem(args, name);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             namedArgumentList: [
                 SlashCommandNamedArgument.fromProps({
@@ -520,8 +521,8 @@ export class SlashCommandHandler {
         }));
         SlashCommandParser.addCommandObject(SlashCommand.fromProps({ name: 'qr-contextclear',
             callback: (args, label) => {
-                this.clearContextMenu(args, label);
-                return '';
+                const pending = this.clearContextMenu(args, label);
+                return pending && typeof pending.then === 'function' ? pending.then(() => '') : '';
             },
             namedArgumentList: [
                 SlashCommandNamedArgument.fromProps({
@@ -684,65 +685,72 @@ export class SlashCommandHandler {
              * @param {string} value
              */
             callback: (args, value) => {
-                if (!args.from) throw new Error('/import requires from= to be set.');
-                if (!value) throw new Error('/import requires the unnamed argument to be set.');
-                let qr = [...this.api.listGlobalSets(), ...this.api.listChatSets()]
-                    .map(it => this.api.getSetByName(it)?.qrList ?? [])
-                    .flat()
-                    .find(it => it.label == args.from)
+                const nativeImport = (args, value) => {
+                    if (!args.from) throw new Error('/import requires from= to be set.');
+                    if (!value) throw new Error('/import requires the unnamed argument to be set.');
+                    let qr = [...this.api.listGlobalSets(), ...this.api.listChatSets()]
+                        .map(it => this.api.getSetByName(it)?.qrList ?? [])
+                        .flat()
+                        .find(it => it.label == args.from)
                 ;
-                if (!qr) {
-                    let [setName, ...qrNameParts] = args.from.split('.');
-                    let qrName = qrNameParts.join('.');
-                    let qrs = QuickReplySet.get(setName);
-                    if (qrs) {
-                        qr = qrs.qrList.find(it => it.label == qrName);
+                    if (!qr) {
+                        let [setName, ...qrNameParts] = args.from.split('.');
+                        let qrName = qrNameParts.join('.');
+                        let qrs = QuickReplySet.get(setName);
+                        if (qrs) {
+                            qr = qrs.qrList.find(it => it.label == qrName);
+                        }
                     }
-                }
-                if (qr) {
-                    const parser = new SlashCommandParser();
-                    const closure = parser.parse(qr.message, true, [], args._abortController, args._debugController);
-                    if (args._debugController) {
-                        closure.source = args.from;
-                    }
-                    const testCandidates = (executor) => {
-                        return (
-                            executor.namedArgumentList.find(arg => arg.name == 'key')
+                    if (qr) {
+                        const parser = new SlashCommandParser();
+                        const closure = parser.parse(qr.message, true, [], args._abortController, args._debugController);
+                        if (args._debugController) {
+                            closure.source = args.from;
+                        }
+                        const testCandidates = (executor) => {
+                            return (
+                                executor.namedArgumentList.find(arg => arg.name == 'key')
                             && executor.unnamedArgumentList.length > 0
                             && executor.unnamedArgumentList[0].value instanceof SlashCommandClosure
-                        ) || (
-                            !executor.namedArgumentList.find(arg => arg.name == 'key')
+                            ) || (
+                                !executor.namedArgumentList.find(arg => arg.name == 'key')
                             && executor.unnamedArgumentList.length > 1
                             && executor.unnamedArgumentList[1].value instanceof SlashCommandClosure
-                        );
-                    };
-                    const candidates = closure.executorList
-                        .filter(executor => ['let', 'var'].includes(executor.command.name))
-                        .filter(testCandidates)
-                        .map(executor => ({
-                            key: executor.namedArgumentList.find(arg => arg.name == 'key')?.value ?? executor.unnamedArgumentList[0].value,
-                            value: executor.unnamedArgumentList[executor.namedArgumentList.find(arg => arg.name == 'key') ? 0 : 1].value,
-                        }))
+                            );
+                        };
+                        const candidates = closure.executorList
+                            .filter(executor => ['let', 'var'].includes(executor.command.name))
+                            .filter(testCandidates)
+                            .map(executor => ({
+                                key: executor.namedArgumentList.find(arg => arg.name == 'key')?.value ?? executor.unnamedArgumentList[0].value,
+                                value: executor.unnamedArgumentList[executor.namedArgumentList.find(arg => arg.name == 'key') ? 0 : 1].value,
+                            }))
                     ;
-                    for (let i = 0; i < value.length; i++) {
-                        const srcName = value[i];
-                        let dstName = srcName;
-                        if (i + 2 < value.length && value[i + 1] == 'as') {
-                            dstName = value[i + 2];
-                            i += 2;
+                        for (let i = 0; i < value.length; i++) {
+                            const srcName = value[i];
+                            let dstName = srcName;
+                            if (i + 2 < value.length && value[i + 1] == 'as') {
+                                dstName = value[i + 2];
+                                i += 2;
+                            }
+                            const pick = candidates.find(it => it.key == srcName);
+                            if (!pick) throw new Error(`No scoped closure named "${srcName}" found in "${args.from}"`);
+                            if (args._scope.existsVariableInScope(dstName)) {
+                                args._scope.setVariable(dstName, pick.value);
+                            } else {
+                                args._scope.letVariable(dstName, pick.value);
+                            }
                         }
-                        const pick = candidates.find(it => it.key == srcName);
-                        if (!pick) throw new Error(`No scoped closure named "${srcName}" found in "${args.from}"`);
-                        if (args._scope.existsVariableInScope(dstName)) {
-                            args._scope.setVariable(dstName, pick.value);
-                        } else {
-                            args._scope.letVariable(dstName, pick.value);
-                        }
+                    } else {
+                        throw new Error(`No Quick Reply found for "${name}".`);
                     }
-                } else {
-                    throw new Error(`No Quick Reply found for "${name}".`);
-                }
-                return '';
+                    return '';
+                };
+                if (!globalThis.__tavernSprintQuickReplies) return nativeImport(args, value);
+                const qr = [...this.api.listGlobalSets(), ...this.api.listChatSets()]
+                    .flatMap(name => this.api.getSetByName(name)?.qrList ?? []).find(qr => qr.label == args.from)
+                    ?? (() => { const [set, ...label] = String(args.from).split('.'); return this.api.getQrByLabel(set, label.join('.')); })();
+                return globalThis.__tavernSprintQuickReplies.withQr(qr, () => nativeImport(args, value));
             },
             namedArgumentList: [
                 SlashCommandNamedArgument.fromProps({ name: 'from',

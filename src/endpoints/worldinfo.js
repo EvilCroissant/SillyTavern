@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -38,11 +39,15 @@ export const router = express.Router();
 
 router.post('/list', async (request, response) => {
     try {
-        const data = [];
         const jsonFiles = (await fs.promises.readdir(request.user.directories.worlds, { withFileTypes: true }))
             .filter((file) => file.isFile() && path.extname(file.name).toLowerCase() === '.json')
             .sort((a, b) => a.name.localeCompare(b.name));
 
+        if (request.body?.namesOnly === true) {
+            return response.send(jsonFiles.map(file => path.parse(file.name).name));
+        }
+
+        const data = [];
         for (const file of jsonFiles) {
             try {
                 const filePath = path.join(request.user.directories.worlds, file.name);
@@ -76,6 +81,37 @@ router.post('/get', (request, response) => {
     const file = readWorldInfoFile(request.user.directories, request.body.name, true);
 
     return response.send(file);
+});
+
+router.get('/get', async (request, response, next) => {
+    const name = request.query.name;
+    if (typeof name !== 'string' || !name) {
+        return response.sendStatus(400);
+    }
+
+    const filename = sanitize(`${name}.json`);
+    const filePath = path.join(request.user.directories.worlds, filename);
+    response.vary('Cookie').vary('Authorization');
+    try {
+        const file = await fs.promises.open(filePath, 'r');
+        try {
+            const stat = await file.stat({ bigint: true });
+            const version = createHash('sha256').update(filePath)
+                .update(`:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`).digest('hex');
+            response.set('Cache-Control', 'private, no-cache');
+            response.set('ETag', `W/"${version}"`);
+            if (request.fresh) return response.status(304).end();
+
+            return response.json(JSON.parse(await file.readFile('utf8')));
+        } finally {
+            await file.close();
+        }
+    } catch (error) {
+        response.removeHeader('ETag');
+        response.set('Cache-Control', 'no-store');
+        if (error.code === 'ENOENT') return response.json({ entries: {} });
+        return next(error);
+    }
 });
 
 router.post('/delete', (request, response) => {

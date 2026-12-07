@@ -689,8 +689,10 @@ function autoConnectInputHandler() {
 }
 
 async function addExtensionsButtonAndMenu() {
-    const buttonHTML = await renderTemplateAsync('wandButton');
-    const extensionsMenuHTML = await renderTemplateAsync('wandMenu');
+    const [buttonHTML, extensionsMenuHTML] = await Promise.all([
+        renderTemplateAsync('wandButton'),
+        renderTemplateAsync('wandMenu'),
+    ]);
 
     $(document.body).append(extensionsMenuHTML);
     $('#leftSendForm').append(buttonHTML);
@@ -1820,11 +1822,16 @@ export async function loadExtensionSettings(settings, versionChanged, enableAuto
 }
 
 export function doDailyExtensionUpdatesCheck() {
-    setTimeout(() => {
+    const checkForUpdates = () => {
         if (extension_settings.notifyUpdates) {
-            checkForExtensionUpdates(false);
+            void checkForExtensionUpdates(false);
         }
-    }, 1);
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(checkForUpdates, { timeout: 2000 });
+    } else {
+        setTimeout(checkForUpdates, 250);
+    }
 }
 
 const concurrencyLimit = 5;

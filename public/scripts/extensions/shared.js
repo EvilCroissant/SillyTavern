@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { CONNECT_API_MAP, createModelIcon, getRequestHeaders, substituteParams } from '../../script.js';
 import { extension_settings, openThirdPartyExtensionMenu } from '../extensions.js';
 import { t } from '../i18n.js';
@@ -518,6 +519,21 @@ export class ConnectionManagerRequestService {
     * @param {string} profileId ID of a given connection profile (from which to infer a completion preset).
     * @param {InstructSettings} instructSettings optional instruct settings
     */
+    static async constructPromptAsync(prompt, profileId, instructSettings = null) {
+        const catalog = globalThis.__tavernSprintPresetCatalog;
+        catalog?.assertActive();
+        const context = SillyTavern.getContext();
+        const profile = this.getProfile(profileId);
+        const selectedApiMap = this.validateProfile(profile);
+        if (selectedApiMap.selected === 'textgenerationwebui') {
+            if (!selectedApiMap.type) throw new Error(`API type ${selectedApiMap.selected} does not support text completions`);
+            const result = await context.TextCompletionService.constructPromptAsync(prompt, profile.instruct, instructSettings);
+            catalog?.assertActive();
+            return result;
+        }
+        return this.constructPrompt(prompt, profileId, instructSettings);
+    }
+
     static constructPrompt(prompt, profileId, instructSettings = null) {
         const context = SillyTavern.getContext();
         const profile = this.getProfile(profileId);

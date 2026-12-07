@@ -1,3 +1,4 @@
+// Adapted from TavernSprint (SanQianQVQ), a6195eb. SPDX-License-Identifier: AGPL-3.0-only
 import { chat, chat_metadata, eventSource, event_types, getRequestHeaders, settingsData, this_chid, characters } from '../../../script.js';
 import { extension_settings } from '../../extensions.js';
 import { QuickReplyApi } from './api/QuickReplyApi.js';
@@ -57,7 +58,7 @@ const loadSets = async () => {
     if (Array.isArray(settingsData?.quickReplyPresets)) {
         setList = settingsData.quickReplyPresets;
     } else {
-        const response = await fetch('/api/settings/get', {
+        const response = await fetch('/api/quick-replies/list', {
             method: 'POST',
             headers: getRequestHeaders(),
             body: JSON.stringify({}),
@@ -67,7 +68,7 @@ const loadSets = async () => {
             return;
         }
 
-        setList = (await response.json()).quickReplyPresets ?? [];
+        setList = await response.json();
     }
 
     if (Array.isArray(setList)) {
@@ -141,6 +142,7 @@ const loadSettings = async () => {
 };
 
 const executeIfReadyElseQueue = async (functionToCall, args) => {
+    if (qrStartupClosed) return;
     if (isReady) {
         log('calling', { functionToCall, args });
         await functionToCall(...args);
@@ -179,62 +181,132 @@ const handleCharChange = () => {
     settings.charConfig = charConfig;
 };
 
+
+let qrStartupInitialized = false;
+let qrStartupAppReady = false;
+let qrStartupClosed = false;
+let qrStartupFinalization;
+let qrStartupResolveReady;
+const qrStartupReady = new Promise(resolve => { qrStartupResolveReady = resolve; });
+function qrStartupCheck() {
+    if (qrStartupClosed) throw new DOMException('Quick Replies closed; refresh before continuing', 'AbortError');
+    globalThis.__tavernSprintQuickReplies?.check();
+}
+function qrStartupDispose() {
+    if (qrStartupClosed) return;
+    qrStartupClosed = true;
+    qrStartupResolveReady(false);
+    isReady = false;
+    executeQueue.length = 0;
+    globalThis.__tavernSprintQuickReplies?.dispose();
+    eventSource.removeListener(event_types.APP_READY, qrStartupOnReady);
+    globalThis.removeEventListener('pagehide', qrStartupPageHide);
+}
+function qrStartupPageHide(event) {
+    if (!event.persisted) qrStartupDispose();
+}
+function qrStartupFinalize() {
+    // A reentrant APP_READY from a startup script must not await its own finalization.
+    if (qrStartupClosed || !qrStartupInitialized || !qrStartupAppReady || qrStartupFinalization) return;
+    qrStartupFinalization = Promise.resolve().then(() => {
+        qrStartupCheck();
+        return finalizeInit();
+    }).then(() => { qrStartupResolveReady(true); });
+    return qrStartupFinalization;
+}
+function qrStartupOnReady() {
+    qrStartupAppReady = true;
+    // Native late replay does not await/catch the listener's Promise.
+    return qrStartupFinalize()?.catch(error => {
+        qrStartupDispose();
+        if (error.name !== 'AbortError') console.error('Quick Reply startup failed', error);
+    });
+}
 export async function init() {
-    await loadSets();
-    await loadSettings();
-    log('settings: ', settings);
-
-    manager = new SettingsUi(settings);
-    document.querySelector('#qr_container').append(await manager.render());
-
-    buttons = new ButtonUi(settings);
-    buttons.show();
-    settings.onSave = () => buttons.refresh();
-
-    globalThis.executeQuickReplyByName = async (name, args = {}, options = {}) => {
-        let qr = [
-            ...settings.config.setList,
-            ...(settings.chatConfig?.setList ?? []),
-            ...(settings.charConfig?.setList ?? []),
-        ]
-            .map(it => it.set.qrList)
-            .flat()
-            .find(it => it.label == name)
-            ;
-        if (!qr) {
-            let [setName, ...qrName] = name.split('.');
-            qrName = qrName.join('.');
-            let qrs = QuickReplySet.get(setName);
-            if (qrs) {
-                qr = qrs.qrList.find(it => it.label == qrName);
-            }
-        }
-        if (qr && qr.onExecute) {
-            return await qr.execute(args, false, true, options);
-        } else {
-            throw new Error(`No Quick Reply found for "${name}".`);
-        }
+    globalThis.__tavernSprintQuickReplyLifecycle = {
+        check: qrStartupCheck,
+        whenReady: () => qrStartupReady,
+        dispose: qrStartupDispose,
+        snapshot: () => ({ initialized: qrStartupInitialized, ready: isReady, closed: qrStartupClosed }),
     };
+    globalThis.addEventListener('pagehide', qrStartupPageHide);
+    eventSource.on(event_types.APP_READY, qrStartupOnReady);
+    try {
+        if (settingsData?.lazyQuickReplies) {
+            const { loadQuickReplyCatalog } = await import('../../quick-reply-catalog.js');
+            if (!await loadQuickReplyCatalog({ QuickReplySet, QuickReply, QuickReplyApi, SettingsUi, SlashCommandHandler, getRequestHeaders })) {
+                await loadSets();
+            }
+        } else {
+            await loadSets();
+        }
+        qrStartupCheck();
+        await loadSettings();
+        qrStartupCheck();
+        log('settings: ', settings);
 
-    quickReplyApi = new QuickReplyApi(settings, manager);
-    const slash = new SlashCommandHandler(quickReplyApi);
-    slash.init();
-    autoExec = new AutoExecuteHandler(settings);
+        manager = new SettingsUi(settings);
+        const renderedSettings = await manager.render();
+        qrStartupCheck();
+        document.querySelector('#qr_container').append(renderedSettings);
 
-    eventSource.on(event_types.APP_READY, async () => await finalizeInit());
+        buttons = new ButtonUi(settings);
+        buttons.show();
+        settings.onSave = () => buttons.refresh();
 
-    globalThis.quickReplyApi = quickReplyApi;
+        globalThis.executeQuickReplyByName = async (name, args = {}, options = {}) => {
+            let qr = [
+                ...settings.config.setList,
+                ...(settings.chatConfig?.setList ?? []),
+                ...(settings.charConfig?.setList ?? []),
+            ]
+                .map(it => it.set.qrList)
+                .flat()
+                .find(it => it.label == name)
+            ;
+            if (!qr) {
+                let [setName, ...qrName] = name.split('.');
+                qrName = qrName.join('.');
+                let qrs = QuickReplySet.get(setName);
+                if (qrs) {
+                    qr = qrs.qrList.find(it => it.label == qrName);
+                }
+            }
+            if (qr && qr.onExecute) {
+                return await qr.execute(args, false, true, options);
+            } else {
+                throw new Error(`No Quick Reply found for "${name}".`);
+            }
+        };
+
+        quickReplyApi = new QuickReplyApi(settings, manager);
+        const slash = new SlashCommandHandler(quickReplyApi);
+        slash.init();
+        autoExec = new AutoExecuteHandler(settings);
+
+        qrStartupCheck();
+        globalThis.quickReplyApi = quickReplyApi;
+        qrStartupInitialized = true;
+        await qrStartupFinalize();
+    } catch (error) {
+        qrStartupDispose();
+        throw error;
+    }
 }
 
 const finalizeInit = async () => {
     debug('executing startup');
+    qrStartupCheck();
     await autoExec.handleStartup();
+    qrStartupCheck();
     debug('/executing startup');
 
     debug(`executing queue (${executeQueue.length} items)`);
     while (executeQueue.length > 0) {
         const func = executeQueue.shift();
+        qrStartupCheck();
         await func();
+        qrStartupCheck();
     }
     debug('/executing queue');
     isReady = true;

@@ -880,6 +880,8 @@ export const wi_anchor_position = {
  * @type {StructuredCloneMap<string,object>}
  * */
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+/** @type {Map<string, Promise<void>>} */
+const pendingWorldInfoReads = new Map();
 
 /**
  * Gets the world info based on chat messages.
@@ -2036,24 +2038,31 @@ export async function loadWorldInfo(name) {
         return;
     }
 
-    if (worldInfoCache.has(name)) {
-        return worldInfoCache.get(name);
-    }
+    await ensureWorldInfoLoaded(name);
+    return worldInfoCache.has(name) ? worldInfoCache.get(name) : null;
+}
 
-    const response = await fetch('/api/worldinfo/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name }),
-        cache: 'no-cache',
-    });
+/** @param {string} name */
+async function ensureWorldInfoLoaded(name) {
+    if (worldInfoCache.has(name)) return;
 
-    if (response.ok) {
+    const pending = pendingWorldInfoReads.get(name);
+    if (pending) return pending;
+
+    const query = new URLSearchParams({ name });
+    const read = fetch(`/api/worldinfo/get?${query}`).then(async response => {
+        if (!response.ok) return;
         const data = await response.json();
-        worldInfoCache.set(name, data);
-        return data;
+        if (pendingWorldInfoReads.get(name) === read && !worldInfoCache.has(name)) {
+            worldInfoCache.set(name, data);
+        }
+    });
+    pendingWorldInfoReads.set(name, read);
+    try {
+        await read;
+    } finally {
+        if (pendingWorldInfoReads.get(name) === read) pendingWorldInfoReads.delete(name);
     }
-
-    return null;
 }
 
 /**
@@ -2072,31 +2081,38 @@ export async function preloadCurrentChatWorldInfo() {
         power_user.persona_description_lorebook,
     ].filter(name => name && world_names.includes(name)));
 
-    await Promise.all([...names].map(name => loadWorldInfo(name)));
+    await Promise.all([...names].map(name => ensureWorldInfoLoaded(name)));
 }
 
 export async function updateWorldInfoList() {
     const result = await fetch('/api/worldinfo/list', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify({ namesOnly: true }),
     });
 
     if (result.ok) {
         const data = await result.json();
         const editorSelected = String($('#world_editor_select').find(':selected').text());
-        world_names = Array.isArray(data) ? data.map(item => item.file_id).filter(Boolean) : [];
-        $('#world_info').find('option[value!=""]').remove();
-        $('#world_editor_select').find('option[value!=""]').remove();
+        world_names = Array.isArray(data) ? data.filter(name => typeof name === 'string' && name.length > 0) : [];
+        const globalOptions = document.createDocumentFragment();
+        const editorOptions = document.createDocumentFragment();
+        const selectedNames = new Set(selected_world_info);
 
         world_names.forEach((item, i) => {
             const globalListOption = new Option(item, i.toString());
-            globalListOption.selected = selected_world_info.includes(item);
+            globalListOption.selected = selectedNames.has(item);
             const editorListOption = new Option(item, i.toString());
             editorListOption.selected = editorSelected === item;
-            $('#world_info').append(globalListOption);
-            $('#world_editor_select').append(editorListOption);
+            globalOptions.append(globalListOption);
+            editorOptions.append(editorListOption);
         });
+        const globalList = $('#world_info');
+        const editorList = $('#world_editor_select');
+        globalList.find('option[value!=""]').remove();
+        editorList.find('option[value!=""]').remove();
+        globalList.append(globalOptions);
+        editorList.append(editorOptions);
     }
 }
 
@@ -4197,6 +4213,7 @@ export async function saveWorldInfo(name, data, immediately = false) {
     }
 
     // Update cache immediately, so any future call can pull from this
+    pendingWorldInfoReads.delete(name);
     worldInfoCache.set(name, data);
 
     if (immediately) {
@@ -4375,9 +4392,8 @@ export async function deleteWorldInfo(worldInfoName) {
         return false;
     }
 
-    if (worldInfoCache.has(worldInfoName)) {
-        worldInfoCache.delete(worldInfoName);
-    }
+    pendingWorldInfoReads.delete(worldInfoName);
+    worldInfoCache.delete(worldInfoName);
 
     const existingWorldIndex = selected_world_info.findIndex((e) => e === worldInfoName);
     if (existingWorldIndex !== -1) {
