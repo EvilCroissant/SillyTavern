@@ -70,7 +70,7 @@ import {
     textValueMatcher,
     uuidv4,
 } from './utils.js';
-import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
+import { countTokensOpenAIAsync, countTokensOpenAIMessagesAsync, getTokenizerModel } from './tokenizers.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -948,131 +948,154 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
 
     // Insert chat messages as long as there is budget available
     const chatPool = [...messages].reverse();
-    for (let index = 0; index < chatPool.length; index++) {
-        const chatPrompt = chatPool[index];
+    const canBatchChatPrompt = chatPrompt => typeof chatPrompt.content === 'string'
+        && !chatPrompt.content.includes('{{')
+        && !Array.isArray(chatPrompt.invocations);
+    let keepAddingChatHistory = true;
+    for (let offset = 0; offset < chatPool.length && keepAddingChatHistory;) {
+        const firstChatPrompt = chatPool[offset];
+        const batchable = canBatchChatPrompt(firstChatPrompt);
+        let batchEnd = offset + 1;
 
-        // We do not want to mutate the prompt
-        const prompt = new Prompt(chatPrompt);
-        prompt.identifier = `chatHistory-${messages.length - index}`;
-        const chatMessage = await Message.fromPromptAsync(promptManager.preparePrompt(prompt));
-
-        if (promptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION && prompt.name) {
-            const messageName = promptManager.isValidName(prompt.name) ? prompt.name : promptManager.sanitizeName(prompt.name);
-            await chatMessage.setName(messageName);
+        while (batchable && batchEnd < Math.min(offset + 16, chatPool.length) && canBatchChatPrompt(chatPool[batchEnd])) {
+            batchEnd++;
         }
 
-        /**
-         * Inline a media attachment into the chat message.
-         * @param {MediaAttachment} media - The media attachment to inline.
-         */
-        async function inlineMediaAttachment(media) {
-            if (!media || !media.url) {
-                return;
-            }
-            if (!media.type) {
-                media.type = MEDIA_TYPE.IMAGE;
-            }
-            if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
-                await chatMessage.addImage(media.url);
-            }
-            if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
-                await chatMessage.addVideo(media.url);
-            }
-            if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
-                await chatMessage.addAudio(media.url);
-            }
-        }
+        const batchStart = offset;
+        const chatPrompts = chatPool.slice(batchStart, batchEnd);
+        offset = batchEnd;
+        const batch = chatPrompts.map((chatPrompt, batchIndex) => {
+            // We do not want to mutate the prompt
+            const prompt = new Prompt(chatPrompt);
+            prompt.identifier = `chatHistory-${messages.length - batchStart - batchIndex}`;
+            const preparedPrompt = promptManager.preparePrompt(prompt);
+            const chatMessage = new Message(preparedPrompt.role, preparedPrompt.content, preparedPrompt.identifier);
 
-        if (Array.isArray(chatPrompt.media) && chatPrompt.media.length) {
-            if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.LIST) {
-                for (const media of chatPrompt.media) {
+            if (promptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION && prompt.name) {
+                chatMessage.name = promptManager.isValidName(prompt.name) ? prompt.name : promptManager.sanitizeName(prompt.name);
+            }
+
+            return { chatPrompt, chatMessage };
+        });
+
+        await Message.countBatchAsync(batch.map(({ chatMessage }) => chatMessage));
+
+        for (const { chatPrompt, chatMessage } of batch) {
+            /**
+             * Inline a media attachment into the chat message.
+             * @param {MediaAttachment} media - The media attachment to inline.
+             */
+            async function inlineMediaAttachment(media) {
+                if (!media || !media.url) {
+                    return;
+                }
+                if (!media.type) {
+                    media.type = MEDIA_TYPE.IMAGE;
+                }
+                if (imageInlining && media.type === MEDIA_TYPE.IMAGE) {
+                    await chatMessage.addImage(media.url);
+                }
+                if (videoInlining && media.type === MEDIA_TYPE.VIDEO) {
+                    await chatMessage.addVideo(media.url);
+                }
+                if (audioInlining && media.type === MEDIA_TYPE.AUDIO) {
+                    await chatMessage.addAudio(media.url);
+                }
+            }
+
+            if (Array.isArray(chatPrompt.media) && chatPrompt.media.length) {
+                if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.LIST) {
+                    for (const media of chatPrompt.media) {
+                        await inlineMediaAttachment(media);
+                    }
+                }
+                if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
+                    const media = chatPrompt.media[chatPrompt.mediaIndex];
                     await inlineMediaAttachment(media);
                 }
             }
-            if (chatPrompt.mediaDisplay === MEDIA_DISPLAY.GALLERY) {
-                const media = chatPrompt.media[chatPrompt.mediaIndex];
-                await inlineMediaAttachment(media);
-            }
-        }
 
-        if (canUseTools && Array.isArray(chatPrompt.invocations)) {
-            const promptIdx = messages.indexOf(chatPrompt);
-            const reasoningIsEligible = toolReasoningMode !== tool_reasoning_modes.DISABLED
-                && promptIdx > lastUserIdx;
-            let previousAssistantReasoning = '';
-            if (reasoningIsEligible) {
-                if (toolReasoningMode === tool_reasoning_modes.ACTIVE_CHAIN) {
-                    // Strict chain mode: skip tool/tool-call messages, then use only the first assistant text boundary.
-                    for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
-                        const candidate = messages[idx];
-                        if (candidate?.role === 'tool') {
-                            continue;
-                        }
-                        if (candidate?.role === 'assistant' && Array.isArray(candidate.invocations)) {
-                            continue;
-                        }
-                        const hasAssistantText = candidate?.role === 'assistant'
-                            && !Array.isArray(candidate.invocations)
-                            && typeof candidate.content === 'string'
-                            && candidate.content.trim().length > 0;
-                        if (hasAssistantText) {
-                            previousAssistantReasoning = String(candidate.reasoning ?? '');
-                        }
-                        break;
-                    }
-                } else if (toolReasoningMode === tool_reasoning_modes.SINCE_LAST_USER) {
-                    // Broad mode: use the latest assistant text reasoning anywhere since the last user.
-                    for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
-                        const candidate = messages[idx];
-                        const hasAssistantText = candidate?.role === 'assistant'
-                            && !Array.isArray(candidate.invocations)
-                            && typeof candidate.content === 'string'
-                            && candidate.content.trim().length > 0;
-                        if (!hasAssistantText) {
-                            continue;
-                        }
-                        const candidateReasoning = String(candidate.reasoning ?? '');
-                        if (candidateReasoning) {
-                            previousAssistantReasoning = candidateReasoning;
+            if (canUseTools && Array.isArray(chatPrompt.invocations)) {
+                const promptIdx = messages.indexOf(chatPrompt);
+                const reasoningIsEligible = toolReasoningMode !== tool_reasoning_modes.DISABLED
+                    && promptIdx > lastUserIdx;
+                let previousAssistantReasoning = '';
+                if (reasoningIsEligible) {
+                    if (toolReasoningMode === tool_reasoning_modes.ACTIVE_CHAIN) {
+                        // Strict chain mode: skip tool/tool-call messages, then use only the first assistant text boundary.
+                        for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
+                            const candidate = messages[idx];
+                            if (candidate?.role === 'tool') {
+                                continue;
+                            }
+                            if (candidate?.role === 'assistant' && Array.isArray(candidate.invocations)) {
+                                continue;
+                            }
+                            const hasAssistantText = candidate?.role === 'assistant'
+                                && !Array.isArray(candidate.invocations)
+                                && typeof candidate.content === 'string'
+                                && candidate.content.trim().length > 0;
+                            if (hasAssistantText) {
+                                previousAssistantReasoning = String(candidate.reasoning ?? '');
+                            }
                             break;
                         }
+                    } else if (toolReasoningMode === tool_reasoning_modes.SINCE_LAST_USER) {
+                        // Broad mode: use the latest assistant text reasoning anywhere since the last user.
+                        for (let idx = promptIdx - 1; idx > lastUserIdx; idx--) {
+                            const candidate = messages[idx];
+                            const hasAssistantText = candidate?.role === 'assistant'
+                                && !Array.isArray(candidate.invocations)
+                                && typeof candidate.content === 'string'
+                                && candidate.content.trim().length > 0;
+                            if (!hasAssistantText) {
+                                continue;
+                            }
+                            const candidateReasoning = String(candidate.reasoning ?? '');
+                            if (candidateReasoning) {
+                                previousAssistantReasoning = candidateReasoning;
+                                break;
+                            }
+                        }
                     }
                 }
+                /** @type {import('./tool-calling.js').ToolInvocation[]} */
+                const invocations = chatPrompt.invocations.map(invocation => {
+                    const clone = structuredClone(invocation);
+                    if (!reasoningIsEligible) {
+                        delete clone.reasoning;
+                    } else if (previousAssistantReasoning && !clone.reasoning) {
+                        // Fall back to adjacent assistant-text reasoning only when the invocation has none of its own.
+                        clone.reasoning = previousAssistantReasoning;
+                    }
+                    return clone;
+                });
+                const toolCallMessage = await Message.createAsync(chatMessage.role, undefined, 'toolCall-' + chatMessage.identifier);
+                const toolResultMessages = await Promise.all(invocations.slice().reverse().map((invocation) => Message.createAsync('tool', invocation.result || '[No content]', invocation.id)));
+                await toolCallMessage.setToolCalls(invocations, includeSignature, includeToolReasoning);
+                if (chatCompletion.canAffordAll([toolCallMessage, ...toolResultMessages])) {
+                    for (const resultMessage of toolResultMessages) {
+                        chatCompletion.insertAtStart(resultMessage, 'chatHistory');
+                    }
+                    chatCompletion.insertAtStart(toolCallMessage, 'chatHistory');
+                } else {
+                    keepAddingChatHistory = false;
+                    break;
+                }
+
+                continue;
             }
-            /** @type {import('./tool-calling.js').ToolInvocation[]} */
-            const invocations = chatPrompt.invocations.map(invocation => {
-                const clone = structuredClone(invocation);
-                if (!reasoningIsEligible) {
-                    delete clone.reasoning;
-                } else if (previousAssistantReasoning && !clone.reasoning) {
-                    // Fall back to adjacent assistant-text reasoning only when the invocation has none of its own.
-                    clone.reasoning = previousAssistantReasoning;
-                }
-                return clone;
-            });
-            const toolCallMessage = await Message.createAsync(chatMessage.role, undefined, 'toolCall-' + chatMessage.identifier);
-            const toolResultMessages = await Promise.all(invocations.slice().reverse().map((invocation) => Message.createAsync('tool', invocation.result || '[No content]', invocation.id)));
-            await toolCallMessage.setToolCalls(invocations, includeSignature, includeToolReasoning);
-            if (chatCompletion.canAffordAll([toolCallMessage, ...toolResultMessages])) {
-                for (const resultMessage of toolResultMessages) {
-                    chatCompletion.insertAtStart(resultMessage, 'chatHistory');
-                }
-                chatCompletion.insertAtStart(toolCallMessage, 'chatHistory');
+
+            if (includeSignature && chatPrompt.signature) {
+                chatMessage.signature = chatPrompt.signature;
+            }
+
+            if (chatCompletion.canAfford(chatMessage)) {
+                chatCompletion.insertAtStart(chatMessage, 'chatHistory');
             } else {
+                keepAddingChatHistory = false;
                 break;
             }
-
-            continue;
-        }
-
-        if (includeSignature && chatPrompt.signature) {
-            chatMessage.signature = chatPrompt.signature;
-        }
-
-        if (chatCompletion.canAfford(chatMessage)) {
-            chatCompletion.insertAtStart(chatMessage, 'chatHistory');
-        } else {
-            break;
         }
     }
 
@@ -1110,18 +1133,12 @@ async function populateDialogueExamples(prompts, chatCompletion, messageExamples
         const newExampleChat = await Message.createAsync('system', substituteParams(oai_settings.new_example_chat_prompt), 'newChat');
         for (const dialogue of [...messageExamples]) {
             const dialogueIndex = messageExamples.indexOf(dialogue);
-            const chatMessages = [];
-
-            for (let promptIndex = 0; promptIndex < dialogue.length; promptIndex++) {
-                const prompt = dialogue[promptIndex];
-                const role = 'system';
-                const content = prompt.content || '';
-                const identifier = `dialogueExamples ${dialogueIndex}-${promptIndex}`;
-
-                const chatMessage = await Message.createAsync(role, content, identifier);
-                await chatMessage.setName(prompt.name);
-                chatMessages.push(chatMessage);
-            }
+            const chatMessages = await Message.createBatchAsync(dialogue.map((prompt, promptIndex) => ({
+                role: 'system',
+                content: prompt.content || '',
+                identifier: `dialogueExamples ${dialogueIndex}-${promptIndex}`,
+                name: prompt.name,
+            })));
 
             if (!chatCompletion.canAffordAll([newExampleChat, ...chatMessages])) {
                 break;
@@ -1185,6 +1202,19 @@ export function getPromptRole(role) {
  * @returns {Promise<void>}
  */
 async function populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples }) {
+    const pendingPromptMessages = [];
+    const countPendingPromptMessages = async () => {
+        if (!pendingPromptMessages.length) return;
+        await Message.countBatchAsync(pendingPromptMessages);
+        for (const message of pendingPromptMessages) {
+            if (!chatCompletion.canAfford(message)) {
+                throw new TokenBudgetExceededError(message.identifier);
+            }
+            chatCompletion.reserveBudget(message);
+        }
+        pendingPromptMessages.length = 0;
+    };
+
     // Helper function for preparing a prompt, that already exists within the prompt collection, for completion
     const addToChatCompletion = async (source, target = null) => {
         // We need the prompts array to determine a position for the source.
@@ -1204,7 +1234,8 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
 
         const index = target ? prompts.index(target) : prompts.index(source);
         const collection = new MessageCollection(source);
-        const message = await Message.fromPromptAsync(prompt);
+        const message = await Message.fromPromptAsync(prompt, { deferTokenCount: true });
+        pendingPromptMessages.push(message);
         collection.add(message);
         chatCompletion.add(collection, index);
     };
@@ -1218,6 +1249,7 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     await addToChatCompletion('charPersonality');
     await addToChatCompletion('scenario');
     await addToChatCompletion('personaDescription');
+    await countPendingPromptMessages();
 
     // Collection of control prompts that will always be positioned last
     chatCompletion.setOverriddenPrompts(prompts.overriddenPrompts);
@@ -1264,9 +1296,12 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     // Bias
     if (bias && bias.trim().length) await addToChatCompletion('bias');
 
+    await countPendingPromptMessages();
+
     const injectToMain = async (/** @type {Prompt} */ prompt, /** @type {string|number} */ position) => {
         if (chatCompletion.has('main')) {
-            const message = await Message.fromPromptAsync(prompt);
+            const message = await Message.fromPromptAsync(prompt, { deferTokenCount: true });
+            pendingPromptMessages.push(message);
             chatCompletion.insert(message, 'main', position);
         } else {
             // Convert the relative prompt to an injection and place it relative to main prompt
@@ -1307,6 +1342,8 @@ async function populateChatCompletion(prompts, chatCompletion, { bias, quietProm
     for (const prompt of prompts.collection.filter(p => p.extension && p.position)) {
         await injectToMain(prompt, prompt.position);
     }
+
+    await countPendingPromptMessages();
 
     // Pre-allocation of tokens for tool data
     if (ToolManager.canPerformToolCalls(type)) {
@@ -1561,6 +1598,7 @@ export async function prepareOpenAIMessages({
 }, dryRun) {
     // Without a character selected, there is no way to accurately calculate tokens
     if (!promptManager.activeCharacter && dryRun) return [null, false];
+    if (!dryRun) promptManager.error = null;
 
     const chatCompletion = new ChatCompletion();
     if (power_user.console_log_prompts) chatCompletion.enableLogging();
@@ -1588,7 +1626,9 @@ export async function prepareOpenAIMessages({
         // Fill the chat completion with as much context as the budget allows
         await populateChatCompletion(prompts, chatCompletion, { bias, quietPrompt, quietImage, type, cyclePrompt, messages, messageExamples });
     } catch (error) {
-        if (error instanceof TokenBudgetExceededError) {
+        if (dryRun && !promptManager.isDryRunCurrent()) {
+            chatCompletion.log(error);
+        } else if (error instanceof TokenBudgetExceededError) {
             toastr.error(t`Mandatory prompts exceed the context size.`);
             chatCompletion.log('Mandatory prompts exceed the context size.');
             promptManager.error = t`Not enough free tokens for mandatory prompts. Raise your token limit or disable custom prompts.`;
@@ -1605,7 +1645,9 @@ export async function prepareOpenAIMessages({
         }
     } finally {
         // Pass chat completion to prompt manager for inspection
-        promptManager.setChatCompletion(chatCompletion);
+        if (!dryRun || promptManager.isDryRunCurrent()) {
+            promptManager.setChatCompletion(chatCompletion);
+        }
 
         if (oai_settings.squash_system_messages && dryRun == false) {
             await chatCompletion.squashSystemMessages();
@@ -3574,6 +3616,43 @@ class Message {
     }
 
     /**
+     * Creates and tokenizes a group of messages with one batch request.
+     * @param {{role: string, content: string, identifier: string, name?: string}[]} entries
+     * @returns {Promise<Message[]>}
+     */
+    static async createBatchAsync(entries) {
+        const messages = entries.map(entry => {
+            const message = new Message(entry.role, entry.content, entry.identifier);
+            message.name = entry.name;
+            return message;
+        });
+        await Message.countBatchAsync(messages, true);
+        return messages;
+    }
+
+    /**
+     * Populates token counts for message objects with one batch request.
+     * @param {Message[]} messages
+     * @returns {Promise<void>}
+     */
+    static async countBatchAsync(messages, countEmpty = false) {
+        const countableMessages = messages.filter(message => countEmpty || (typeof message.content === 'string' && message.content.length > 0) || message.name);
+        if (!countableMessages.length) return;
+
+        const model = getTokenizerModel();
+        const rawCounts = await countTokensOpenAIMessagesAsync(countableMessages.map(message => ({
+            role: message.role,
+            content: message.content,
+            ...(message.name !== undefined && { name: message.name }),
+        })));
+        const messagePadding = model === 'claude' ? 0 : 2;
+
+        countableMessages.forEach((message, index) => {
+            message.tokens = rawCounts[index] - messagePadding;
+        });
+    }
+
+    /**
      * Reconstruct the message from a tool invocation.
      * @param {import('./tool-calling.js').ToolInvocation[]} invocations - The tool invocations to reconstruct the message from.
      * @param {boolean} includeSignature Whether to include the signature in the tool calls.
@@ -3797,7 +3876,10 @@ class Message {
      * @param {Object} prompt - The prompt object.
      * @returns {Promise<Message>} A new instance of Message.
      */
-    static fromPromptAsync(prompt) {
+    static fromPromptAsync(prompt, options = {}) {
+        if (options.deferTokenCount) {
+            return Promise.resolve(new Message(prompt.role, prompt.content, prompt.identifier));
+        }
         return Message.createAsync(prompt.role, prompt.content, prompt.identifier);
     }
 
@@ -3933,6 +4015,7 @@ export class ChatCompletion {
 
         let lastMessage = null;
         let squashedMessages = [];
+        const messagesToRecount = new Set();
 
         for (let message of this.messages.collection) {
             // Force exclude empty messages
@@ -3947,7 +4030,7 @@ export class ChatCompletion {
             if (shouldSquash(message)) {
                 if (lastMessage && shouldSquash(lastMessage)) {
                     lastMessage.content += '\n' + message.content;
-                    lastMessage.tokens = await tokenHandler.countAsync({ role: lastMessage.role, content: lastMessage.content });
+                    messagesToRecount.add(lastMessage);
                 } else {
                     squashedMessages.push(message);
                     lastMessage = message;
@@ -3959,6 +4042,7 @@ export class ChatCompletion {
         }
 
         this.messages.collection = squashedMessages;
+        await Message.countBatchAsync([...messagesToRecount]);
     }
 
     /**

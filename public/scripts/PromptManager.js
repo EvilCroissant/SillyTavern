@@ -2,11 +2,11 @@
 
 import { DOMPurify } from '../lib.js';
 
-import { event_types, eventSource, is_send_press, main_api, substituteParams } from '../script.js';
-import { is_group_generating } from './group-chats.js';
+import { event_types, eventSource, getCurrentChatId, is_send_press, main_api, substituteParams, this_chid } from '../script.js';
+import { is_group_generating, selected_group } from './group-chats.js';
 import { Message, MessageCollection, TokenHandler } from './openai.js';
 import { power_user } from './power-user.js';
-import { debounce, waitUntilCondition, escapeHtml, uuidv4 } from './utils.js';
+import { debounce, escapeHtml, uuidv4 } from './utils.js';
 import { debounce_timeout } from './constants.js';
 import { renderTemplateAsync } from './templates.js';
 import { Popup } from './popup.js';
@@ -298,6 +298,15 @@ export class PromptCollection {
 }
 
 class PromptManager {
+    #renderVersion = 0;
+    #renderPromise = Promise.resolve();
+    #dryRunTimer = null;
+    #dryRunPromise = null;
+    #dryRunVersion = null;
+    #dryRunChat = null;
+    #dryRunRequested = false;
+    #generationDepth = 0;
+
     get promptSources() {
         return {
             charDescription: t`Character Description`,
@@ -441,12 +450,17 @@ class PromptManager {
 
         // Enable and disable prompts
         this.handleToggle = (event) => {
-            const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
+            const row = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt');
+            const promptID = row.dataset.pmIdentifier;
             const promptOrderEntry = this.getPromptOrderEntry(this.activeCharacter, promptID);
             const counts = this.tokenHandler.getCounts();
 
             counts[promptID] = null;
             promptOrderEntry.enabled = !promptOrderEntry.enabled;
+            row.classList.toggle(this.configuration.prefix + 'prompt_manager_prompt_disabled', !promptOrderEntry.enabled);
+            const toggle = row.querySelector('.prompt-manager-toggle-action');
+            toggle.classList.toggle('fa-toggle-on', promptOrderEntry.enabled);
+            toggle.classList.toggle('fa-toggle-off', !promptOrderEntry.enabled);
             this.render();
             this.saveServiceSettings();
         };
@@ -857,41 +871,101 @@ class PromptManager {
     /**
      * Main rendering function
      *
-     * @param afterTryGenerate - Whether a dry run should be attempted before rendering
+     * @param {boolean} [afterTryGenerate=true] Whether to refresh token statistics in the background
      */
     render(afterTryGenerate = true) {
         if (main_api !== 'openai') return;
 
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
-        this.error = null;
+        if (afterTryGenerate) this.error = null;
+        this.#renderVersion++;
+        this.#dryRunRequested = afterTryGenerate;
+        clearTimeout(this.#dryRunTimer);
+        this.#renderUI();
+        this.#scheduleDryRun();
+    }
 
-        waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).then(async () => {
-            if (true === afterTryGenerate) {
-                // Executed during dry-run for determining context composition
-                this.profileStart('filling context');
-                this.tryGenerate().finally(async () => {
-                    this.profileEnd('filling context');
-                    this.profileStart('render');
-                    const scrollPosition = this.#getScrollPosition();
-                    await this.renderPromptManager();
-                    await this.renderPromptManagerListItems();
-                    this.makeDraggable();
-                    this.#setScrollPosition(scrollPosition);
-                    this.profileEnd('render');
-                });
-            } else {
-                // Executed during live communication
-                this.profileStart('render');
-                const scrollPosition = this.#getScrollPosition();
-                await this.renderPromptManager();
-                await this.renderPromptManagerListItems();
-                this.makeDraggable();
-                this.#setScrollPosition(scrollPosition);
-                this.profileEnd('render');
-            }
-        }).catch(() => {
-            console.log('Timeout while waiting for send press to be false');
+    /** Render the latest settings, serializing asynchronous template updates. */
+    #renderUI() {
+        const version = this.#renderVersion;
+        this.#renderPromise = this.#renderPromise.then(async () => {
+            if (version !== this.#renderVersion || main_api !== 'openai') return;
+            if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
+
+            this.profileStart('render');
+            const scrollPosition = this.#getScrollPosition();
+            await this.renderPromptManager();
+            await this.renderPromptManagerListItems();
+            this.makeDraggable();
+            this.#setScrollPosition(scrollPosition);
+            this.profileEnd('render');
+        }).catch(error => {
+            console.warn('Could not render prompt manager', error);
         });
+        return this.#renderPromise;
+    }
+
+    /** Coalesce changes and run one context preview at a time. */
+    #scheduleDryRun() {
+        clearTimeout(this.#dryRunTimer);
+        if (!this.#dryRunRequested || this.#generationDepth || this.#dryRunPromise) return;
+
+        this.#dryRunTimer = setTimeout(() => {
+            if (main_api !== 'openai') return;
+            if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
+            if (is_send_press || is_group_generating) {
+                this.#scheduleDryRun();
+                return;
+            }
+
+            this.#dryRunVersion = this.#renderVersion;
+            this.#dryRunChat = { id: getCurrentChatId(), characterId: this_chid, groupId: selected_group };
+            this.#dryRunRequested = false;
+            this.#dryRunPromise = Promise.resolve().then(async () => {
+                if (!this.isDryRunCurrent()) return;
+                this.profileStart('filling context');
+                try {
+                    await this.tryGenerate();
+                } finally {
+                    this.profileEnd('filling context');
+                }
+                if (this.isDryRunCurrent()) await this.#renderUI();
+            }).catch(error => {
+                console.warn('Could not refresh prompt token counts', error);
+            }).finally(() => {
+                this.#dryRunPromise = null;
+                this.#dryRunVersion = null;
+                this.#dryRunChat = null;
+                this.#scheduleDryRun();
+            });
+        }, debounce_timeout.standard);
+    }
+
+    /** @returns {boolean} Whether the active preview still matches the current settings. */
+    isDryRunCurrent() {
+        return this.#generationDepth === 0 && main_api === 'openai'
+            && (this.#dryRunVersion === null || this.#dryRunVersion === this.#renderVersion)
+            && (this.#dryRunChat === null || (this.#dryRunChat.id === getCurrentChatId()
+                && this.#dryRunChat.characterId === this_chid && this.#dryRunChat.groupId === selected_group));
+    }
+
+    /** Give live generation priority and invalidate an active preview. */
+    pauseDryRun() {
+        this.#generationDepth++;
+        this.#renderVersion++;
+        this.#dryRunRequested ||= this.#dryRunPromise !== null;
+        clearTimeout(this.#dryRunTimer);
+    }
+
+    /** Resume statistics requested during live generation. */
+    resumeDryRun() {
+        this.#generationDepth = Math.max(0, this.#generationDepth - 1);
+        this.#scheduleDryRun();
+    }
+
+    /** @returns {Promise<void>} Completion of an already running context preview. */
+    async waitForDryRun() {
+        await this.#dryRunPromise;
     }
 
     /**

@@ -117,6 +117,7 @@ import {
     initOpenAI,
     isCustomConnectionTransition,
     deferSettingsSaveForCustomConnection,
+    promptManager,
 } from './scripts/openai.js';
 
 import {
@@ -4762,6 +4763,8 @@ export async function Generate(type, options = {}, dryRun = false) {
 
     let started = false;
     let result;
+    const generationPromptManager = dryRun ? null : promptManager;
+    generationPromptManager?.pauseDryRun();
     try {
         // Prevent generation from shallow characters
         await unshallowCharacter(this_chid);
@@ -4786,6 +4789,7 @@ export async function Generate(type, options = {}, dryRun = false) {
 
         result = await generateInternal(type, options, dryRun);
     } finally {
+        generationPromptManager?.resumeDryRun();
         // Preparation can return or throw before the stop button ever appears.
         // Pair lifecycle events independently of the button's visual state.
         if (!dryRun) unblockGeneration(type);
@@ -4856,6 +4860,8 @@ async function generateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     if (selected_group && !is_group_generating) {
         if (!dryRun) {
+            await promptManager?.waitForDryRun();
+            if (abortController.signal.aborted) return;
             // Returns the promise that generateGroupWrapper returns; resolves when generation is done
             return generateGroupWrapper(false, type, { quiet_prompt, force_chid, signal: abortController.signal, quietImage, jsonSchema });
         }
@@ -4962,6 +4968,13 @@ async function generateInternal(type, { automatic_trigger, force_name2, quiet_pr
     } else if (textareaText == '' && !automatic_trigger && !dryRun && [undefined, 'normal'].includes(type) && main_api == 'openai' && oai_settings.send_if_empty.trim().length > 0 && !depth) {
         // Use send_if_empty if set and the user message is empty. Only when sending messages normally
         await sendMessageAsUser(oai_settings.send_if_empty.trim(), messageBias);
+    }
+
+    if (!dryRun) {
+        // Display the user's message before waiting for an older statistics pass.
+        // Shared world-info injections and prompt state are rebuilt after it settles.
+        await promptManager?.waitForDryRun();
+        if (abortController.signal.aborted) return;
     }
 
     let {
@@ -6387,9 +6400,7 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
         },
     };
 
-    if (power_user.message_token_count_enabled) {
-        message.extra.token_count = await getTokenCountAsync(message.mes, 0);
-    }
+    const tokenCountText = message.mes;
 
     // Lock user avatar to a persona.
     if (avatar in power_user.personas) {
@@ -6406,11 +6417,17 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
 
     chat_metadata.tainted = true;
 
+    let tokenCountMessage = message;
     if (typeof insertAt === 'number' && insertAt >= 0 && insertAt <= chat.length) {
         chat.splice(insertAt, 0, message);
         await saveChatConditional();
         await eventSource.emit(event_types.MESSAGE_SENT, insertAt);
         await reloadCurrentChat();
+        const reloadedMessage = chat[insertAt];
+        if (reloadedMessage?.send_date === message.send_date && reloadedMessage?.name === message.name
+            && reloadedMessage?.mes === message.mes) {
+            tokenCountMessage = reloadedMessage;
+        }
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, insertAt);
     } else {
         chat.push(message);
@@ -6421,7 +6438,35 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
         await eventSource.emit(event_types.USER_MESSAGE_RENDERED, chat_id);
     }
 
+    if (power_user.message_token_count_enabled) {
+        void updateUserMessageTokenCount(tokenCountMessage, tokenCountText);
+    }
+
     return message;
+}
+
+/**
+ * Update display-only token statistics after the message has been rendered.
+ * @param {ChatMessage} message The inserted message
+ * @param {string} text The original text to count
+ */
+async function updateUserMessageTokenCount(message, text) {
+    const chatId = getCurrentChatId();
+    const characterId = this_chid;
+    const groupId = selected_group;
+    const content = message.mes;
+    try {
+        const tokenCount = await getTokenCountAsync(text, 0);
+        const messageId = chat.indexOf(message);
+        if (chatId !== getCurrentChatId() || characterId !== this_chid || groupId !== selected_group
+            || messageId === -1 || message.mes !== content || !power_user.message_token_count_enabled) return;
+
+        message.extra.token_count = tokenCount;
+        chatElement.find(`.mes[mesid="${messageId}"] .tokenCounterDisplay`).text(tokenCount ? `${tokenCount}t` : '');
+        saveChatDebounced();
+    } catch (error) {
+        console.warn('Could not count user message tokens', error);
+    }
 }
 
 /**

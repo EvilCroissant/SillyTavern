@@ -6,7 +6,7 @@ import { extension_settings, getContext } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
 import { isMobile } from './RossAscends-mods.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
-import { getTokenCountAsync } from './tokenizers.js';
+import { getTokenCountAsync, getTokenCountsAsync } from './tokenizers.js';
 import { power_user } from './power-user.js';
 import { getTagKeyForEntity } from './tags.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS } from './constants.js';
@@ -4732,6 +4732,38 @@ function parseDecorators(content) {
 }
 
 /**
+ * Counts cumulative world info text, prefetching predictable budget checks.
+ * @param {string} content Content accumulated through the current entry.
+ * @param {object[]} entries Entries in activation order.
+ * @param {number} entryIndex Current entry index.
+ * @param {Map<string, number>} cache Counts for the current batch of prefixes.
+ * @returns {Promise<number>} Exact token count of the accumulated content.
+ */
+async function getWorldInfoBudgetTokenCount(content, entries, entryIndex, cache) {
+    if (cache.has(content)) return cache.get(content);
+
+    cache.clear();
+    const prefixes = [content];
+    let prefix = content;
+    let batchSize = content.length;
+    for (const entry of entries.slice(entryIndex + 1, entryIndex + 16)) {
+        // Keep macro evaluation and probability rolls in the activation loop.
+        if (typeof entry.content !== 'string' || entry.content.includes('{{')
+            || (entry.useProbability && entry.probability !== 100)) break;
+
+        prefix += `${entry.content}\n`;
+        if (entry.ignoreBudget) continue;
+        if (batchSize + prefix.length > 1024 * 1024) break;
+        prefixes.push(prefix);
+        batchSize += prefix.length;
+    }
+
+    const counts = await getTokenCountsAsync(prefixes);
+    prefixes.forEach((text, index) => cache.set(text, counts[index]));
+    return counts[0];
+}
+
+/**
  * Performs a scan on the chat and returns the world info activated.
  * @param {string[]} chat The chat messages to scan, in reverse order.
  * @param {number} maxContext The maximum context size of the generation.
@@ -5041,6 +5073,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
 
         let newContent = '';
+        const budgetTokenCounts = new Map();
         const textToScanTokens = await getTokenCountAsync(allActivatedText);
 
         filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects);
@@ -5050,7 +5083,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
         let ignoresBudget = newEntries.filter(e => e.ignoreBudget).length;
 
-        for (const entry of newEntries) {
+        for (const [entryIndex, entry] of newEntries.entries()) {
             ignoresBudget -= (entry.ignoreBudget ? 1 : 0);
             if (token_budget_overflowed && !entry.ignoreBudget) {
                 if (ignoresBudget > 0) {
@@ -5092,7 +5125,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             entry.content = substituteParams(entry.content);
             newContent += `${entry.content}\n`;
 
-            if (!entry.ignoreBudget && (textToScanTokens + (await getTokenCountAsync(newContent))) >= budget) {
+            if (!entry.ignoreBudget && (textToScanTokens + (await getWorldInfoBudgetTokenCount(newContent, newEntries, entryIndex, budgetTokenCounts))) >= budget) {
                 if (!token_budget_overflowed) {
                     console.debug('[WI] --- BUDGET OVERFLOW CHECK ---');
                     if (world_info_overflow_alert) {

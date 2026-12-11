@@ -28,6 +28,9 @@ describe('generation cancellation and cleanup', () => {
             console: { log: jest.fn(), debug: jest.fn(), error: jest.fn(), trace: jest.fn() },
             localStorage: { getItem: () => null }, event_types,
             abortController: new AbortController(),
+            promptManager: {
+                pauseDryRun: jest.fn(), resumeDryRun: jest.fn(), waitForDryRun: jest.fn(async () => {}),
+            },
             is_send_press: true, generation_started: null, streamingProcessor: null,
             document: { body: { dataset: { generating: 'true' } } },
             chat: [], chat_metadata: {}, this_chid: '0',
@@ -104,6 +107,8 @@ describe('generation cancellation and cleanup', () => {
         await expect(context.Generate('normal')).rejects.toThrow('Character load failed');
         expect(context.is_send_press).toBe(false);
         expect(ended).not.toHaveBeenCalled();
+        expect(context.promptManager.pauseDryRun).toHaveBeenCalledTimes(1);
+        expect(context.promptManager.resumeDryRun).toHaveBeenCalledTimes(1);
     });
 
     test('stopping a visible generation announces completion exactly once', async () => {

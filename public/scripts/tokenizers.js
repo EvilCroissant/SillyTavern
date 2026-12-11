@@ -157,6 +157,7 @@ const textEncoder = new TextEncoder();
 const objectStore = localforage.createInstance({ name: 'SillyTavern_ChatCompletions' });
 
 let tokenCache = {};
+const pendingOpenAITokenCounts = new Map();
 
 /**
  * Guesstimates the token count for a string.
@@ -566,6 +567,22 @@ function counterWrapperOpenAIAsync(text) {
     return countTokensOpenAIAsync(message, true);
 }
 
+/**
+ * Counts each text independently, batching OpenAI-compatible tokenizer requests.
+ * @param {string[]} texts Texts to tokenize.
+ * @returns {Promise<number[]>} Token count for each text.
+ */
+export async function getTokenCountsAsync(texts) {
+    if (main_api !== 'openai' || power_user.token_padding === undefined) {
+        return Promise.all(texts.map(text => getTokenCountAsync(text)));
+    }
+
+    const nonemptyTexts = texts.filter(text => typeof text === 'string' && text.length > 0);
+    const counts = await countTokensOpenAIMessagesAsync(nonemptyTexts.map(content => ({ content })));
+    let index = 0;
+    return texts.map(text => typeof text === 'string' && text.length > 0 ? counts[index++] : 0);
+}
+
 export function getTokenizerModel() {
     // OpenAI models always provide their own tokenizer
     if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI) {
@@ -844,46 +861,95 @@ export function countTokensOpenAI(messages, full = false) {
  * @returns {Promise<number>} Token count.
  */
 export async function countTokensOpenAIAsync(messages, full = false) {
-    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${getTokenizerModel()}`;
-    const cacheObject = getTokenCacheObject();
-
     if (!Array.isArray(messages)) {
         messages = [messages];
     }
 
-    let token_count = 0;
+    const model = getTokenizerModel();
+    const tokenCounts = await countTokensOpenAIMessagesAsync(messages);
+    const token_count = tokenCounts.reduce((total, count) => total + count, 0);
+
+    if (!full && model !== 'claude') return token_count - 2;
+
+    return token_count;
+}
+
+/**
+ * Returns raw OpenAI-compatible token counts for each message, batching cache misses into one request.
+ * @param {object[]} messages Messages to tokenize.
+ * @returns {Promise<number[]>} Token count per message before completion padding is applied.
+ */
+export async function countTokensOpenAIMessagesAsync(messages) {
+    const model = getTokenizerModel();
+    const cacheObject = getTokenCacheObject();
+    const counts = [];
+    const cacheKeys = [];
+    const newRequests = new Map();
 
     for (const message of messages) {
-        const model = getTokenizerModel();
-
-        if (model === 'claude') {
-            full = true;
-        }
-
         const hash = getStringHash(JSON.stringify(message));
         const cacheKey = `${model}-${hash}`;
+        cacheKeys.push(cacheKey);
         const cachedCount = cacheObject[cacheKey];
 
         if (typeof cachedCount === 'number') {
-            token_count += cachedCount;
-        } else {
-            const data = await jQuery.ajax({
-                async: true,
-                type: 'POST', //
-                url: tokenizerEndpoint,
-                data: JSON.stringify([message]),
-                dataType: 'json',
-                contentType: 'application/json',
-            });
-
-            token_count += Number(data.token_count);
-            cacheObject[cacheKey] = Number(data.token_count);
+            counts.push(Promise.resolve(cachedCount));
+            continue;
         }
+
+        let pendingCount = pendingOpenAITokenCounts.get(cacheKey);
+        if (!pendingCount) {
+            let resolveCount;
+            let rejectCount;
+            pendingCount = new Promise((resolve, reject) => {
+                resolveCount = resolve;
+                rejectCount = reject;
+            });
+            pendingOpenAITokenCounts.set(cacheKey, pendingCount);
+            newRequests.set(cacheKey, { message, resolveCount, rejectCount });
+        }
+
+        counts.push(pendingCount);
     }
 
-    if (!full) token_count -= 2;
+    if (newRequests.size) {
+        const tokenizerEndpoint = `/api/tokenizers/openai/count-batch?model=${encodeURIComponent(model)}`;
+        const entries = [...newRequests.entries()];
+        jQuery.ajax({
+            async: true,
+            type: 'POST',
+            url: tokenizerEndpoint,
+            data: JSON.stringify(entries.map(([, entry]) => entry.message)),
+            dataType: 'json',
+            contentType: 'application/json',
+        }).then(data => {
+            if (!Array.isArray(data.token_counts) || data.token_counts.length !== entries.length) {
+                throw new Error('The token count response did not match the batch request');
+            }
+            const tokenCounts = data.token_counts.map(Number);
+            if (tokenCounts.some(count => !Number.isFinite(count) || count < 0)) {
+                throw new Error('The token count response contained an invalid count');
+            }
 
-    return token_count;
+            entries.forEach(([cacheKey, entry], index) => {
+                const count = tokenCounts[index];
+                cacheObject[cacheKey] = count;
+                entry.resolveCount(count);
+                pendingOpenAITokenCounts.delete(cacheKey);
+            });
+        }).catch(error => {
+            for (const [cacheKey, entry] of entries) {
+                entry.rejectCount(error);
+                pendingOpenAITokenCounts.delete(cacheKey);
+            }
+        });
+    }
+
+    const rawCounts = await Promise.all(counts);
+    cacheKeys.forEach((cacheKey, index) => {
+        cacheObject[cacheKey] = rawCounts[index];
+    });
+    return rawCounts;
 }
 
 /**
