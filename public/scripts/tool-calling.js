@@ -11,6 +11,7 @@ import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 import { isTrueBoolean } from './utils.js';
+import { t } from './i18n.js';
 
 /**
  * @typedef {object} ToolInvocation
@@ -873,7 +874,7 @@ export class ToolManager {
      * @param {ToolInvocation[]} invocations Tool invocations.
      * @returns {string} Formatted message with tool invocations.
      */
-    static #formatToolInvocationMessage(invocations) {
+    static formatToolInvocationMessage(invocations) {
         const data = structuredClone(invocations);
         const detailsElement = document.createElement('details');
         const summaryElement = document.createElement('summary');
@@ -893,11 +894,25 @@ export class ToolManager {
     }
 
     /**
-     * Saves function tool invocations to the last user chat message extra metadata.
+     * Saves function tool invocations to the chat or to the active swipe.
      * @param {ToolInvocation[]} invocations Successful tool invocations
+     * @param {ChatMessage?} swipeMessage Assistant message whose active swipe owns these invocations
      */
-    static async saveFunctionToolInvocations(invocations) {
+    static async saveFunctionToolInvocations(invocations, swipeMessage = null) {
         if (!Array.isArray(invocations) || invocations.length === 0) {
+            return;
+        }
+        if (swipeMessage) {
+            swipeMessage.extra ??= {};
+            swipeMessage.extra.swipe_tool_calls ??= [];
+            swipeMessage.extra.swipe_tool_calls.push({
+                // '...' is the placeholder shown while nothing has been written yet
+                text: swipeMessage.mes === '...' ? '' : swipeMessage.mes,
+                tool_invocations: invocations,
+                api: getGeneratingApi(),
+                model: getGeneratingModel(),
+            });
+            await eventSource.emit(event_types.TOOL_CALLS_PERFORMED, invocations);
             return;
         }
         const message = {
@@ -905,7 +920,7 @@ export class ToolManager {
             force_avatar: system_avatar,
             is_system: true,
             is_user: false,
-            mes: ToolManager.#formatToolInvocationMessage(invocations),
+            mes: ToolManager.formatToolInvocationMessage(invocations),
             extra: {
                 isSmallSys: true,
                 tool_invocations: invocations,
@@ -926,7 +941,7 @@ export class ToolManager {
      * @returns {void}
      */
     static showToolCallError(errors) {
-        toastr.error('An error occurred while invoking function tools. Click here for more details.', 'Tool Calling', {
+        toastr.error(t`An error occurred while invoking function tools. Click here for more details.`, 'Tool Calling', {
             onclick: () => Popup.show.text('Tool Calling Errors', DOMPurify.sanitize(errors.map(e => `${e.cause}: ${e.message}`).join('<br>'))),
             timeOut: 5000,
         });
