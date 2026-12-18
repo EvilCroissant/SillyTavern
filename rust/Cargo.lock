@@ -2469,6 +2469,7 @@ dependencies = [
  "chrono",
  "clap",
  "crc32fast",
+ "dunce",
  "flate2",
  "futures-util",
  "git2",

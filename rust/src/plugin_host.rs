@@ -86,8 +86,8 @@ impl Host {
             .map_err(io::Error::other)?;
         let mut init = json!({
             "plugins": plugins,
-            "configPath": config_path,
-            "dataRoot": app.data_root,
+            "configPath": dunce::simplified(config_path),
+            "dataRoot": dunce::simplified(&app.data_root),
             "commandLineArgs": args,
         });
         let mut random = [0; 32];

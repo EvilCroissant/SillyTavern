@@ -573,7 +573,8 @@ fn version_info(root: &std::path::Path) -> Value {
 }
 
 fn server_root() -> io::Result<PathBuf> {
-    let executable = std::env::current_exe()?.canonicalize()?;
+    // Git and JavaScript file URLs expect ordinary Windows paths where possible.
+    let executable = dunce::canonicalize(std::env::current_exe()?)?;
     let has_assets = |path: &&std::path::Path| {
         path.join("default/config.yaml").is_file() && path.join("public/index.html").is_file()
     };

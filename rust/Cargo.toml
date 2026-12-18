@@ -41,6 +41,7 @@ flate2 = "1"
 hyper = { version = "1", features = ["http1"] }
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls", "copy-dylibs"] }
 notify = "8"
+dunce = "1.0.5"
 icu_collator = "2"
 icu_locale_core = "2"
 qs_rust = { version = "1.0.5", features = ["serde"] }
