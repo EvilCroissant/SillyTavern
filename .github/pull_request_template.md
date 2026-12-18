@@ -1,4 +1,4 @@
-<!-- Put X in the box below to confirm -->
+<!-- Put X in the boxes below to confirm -->
 
 <!--
 Adding a new named external provider or service?

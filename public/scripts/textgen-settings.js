@@ -1323,7 +1323,7 @@ export async function generateTextGenWithStreaming(generate_data, signal) {
 
     return async function* streamData() {
         let text = '';
-        /** @type {import('./logprobs.js').TokenLogprobs | null} */
+        /** @type {import('./logprobs.js').TokenLogprobs | import('./logprobs.js').TokenLogprobs[] | null} */
         let logprobs = null;
         const swipes = [];
         const toolCalls = [];
@@ -1347,13 +1347,32 @@ export async function generateTextGenWithStreaming(generate_data, signal) {
             } else {
                 const newText = data?.choices?.[0]?.text || data?.content || '';
                 text += newText;
-                logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
+                logprobs = parseTextgenStreamingLogprobs(newText, data);
                 state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
             }
 
             yield { text, swipes, logprobs, toolCalls, state };
         }
     };
+}
+
+/**
+ * Parses the logprobs of one streamed chunk. Most servers send one token per chunk,
+ * but KoboldCpp sends the logprobs of all tokens in one extra chunk without text.
+ * @param {string} text Text of the chunk
+ * @param {object} data Parsed chunk
+ * @returns {import('./logprobs.js').TokenLogprobs | import('./logprobs.js').TokenLogprobs[] | null} Converted logprobs
+ */
+function parseTextgenStreamingLogprobs(text, data) {
+    const logprobs = data?.choices?.[0]?.logprobs;
+
+    if (Array.isArray(logprobs?.tokens) && Array.isArray(logprobs?.top_logprobs) && (logprobs.tokens.length > 1 || !text)) {
+        return logprobs.tokens
+            .map((token, i) => parseTextgenLogprobs(token, { top_logprobs: [logprobs.top_logprobs[i]] }))
+            .filter(Boolean);
+    }
+
+    return parseTextgenLogprobs(text, logprobs || data?.completion_probabilities);
 }
 
 /**
@@ -1376,6 +1395,7 @@ export function parseTextgenLogprobs(token, logprobs) {
         case APHRODITE:
         case MANCER:
         case INFERMATICAI:
+        case GENERIC:
         case OOBA: {
             /** @type {Record<string, number>[]} */
             const topLogprobs = logprobs.top_logprobs;

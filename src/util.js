@@ -18,7 +18,8 @@ import mime from 'mime-types';
 import { default as simpleGit } from 'simple-git';
 import chalk from 'chalk';
 import bytes from 'bytes';
-import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE } from './constants.js';
+import sanitize from 'sanitize-filename';
+import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE, IMPORT_IMAGE_EXTENSIONS } from './constants.js';
 import { serverDirectory } from './server-directory.js';
 import writeFileAtomic, { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { isFirefox } from './express-common.js';
@@ -307,7 +308,7 @@ export function normalizeZipEntryPath(entryName) {
     normalized = normalized.replace(/^\.\/+/g, '');
     normalized = path.posix.normalize(normalized);
 
-    if (!normalized || normalized === '.' || normalized.startsWith('..')) {
+    if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
         return null;
     }
 
@@ -316,6 +317,20 @@ export function normalizeZipEntryPath(entryName) {
     }
 
     return normalized;
+}
+
+/**
+ * Gets the extension to store an image from an imported archive with.
+ * @param {string} [fileName] File name inside of the archive
+ * @param {string?} [fallback='.png'] Extension to use for a name without one
+ * @returns {string?} Extension with a leading dot, or null if the file is not a supported image
+ */
+export function getImportImageExtension(fileName, fallback = '.png') {
+    const extension = path.extname(String(fileName ?? '')).toLowerCase();
+    if (!extension) {
+        return fallback;
+    }
+    return IMPORT_IMAGE_EXTENSIONS.has(extension.slice(1)) ? extension : null;
 }
 
 /**
@@ -457,8 +472,7 @@ export async function getImageBuffers(zipFilePath) {
             } else {
                 zipfile.readEntry();
                 zipfile.on('entry', (entry) => {
-                    const mimeType = mime.lookup(entry.fileName);
-                    if (mimeType && mimeType.startsWith('image/') && !entry.fileName.startsWith('__MACOSX')) {
+                    if (getImportImageExtension(entry.fileName, null) && !entry.fileName.startsWith('__MACOSX')) {
                         zipfile.openReadStream(entry, (err, readStream) => {
                             if (err) {
                                 reject(err);
@@ -472,6 +486,8 @@ export async function getImageBuffers(zipFilePath) {
                                     imageBuffers.push([path.parse(entry.fileName).base, Buffer.concat(chunks)]);
                                     zipfile.readEntry(); // Continue to the next entry
                                 });
+
+                                readStream.on('error', reject);
                             }
                         });
                     } else {
@@ -668,6 +684,21 @@ export function sanitizeSafeCharacterReplacements(char) {
 }
 
 /**
+ * Sanitizes a value for use as a single file or folder name.
+ * Returns an empty string when nothing usable is left, so callers can reject the name.
+ * @param {unknown} value Name to sanitize
+ * @param {Parameters<typeof sanitize>[1]} [options] Options for sanitize()
+ * @returns {string} Sanitized name, or an empty string if the name is not usable
+ */
+export function sanitizeFileName(value, options) {
+    if (typeof value !== 'string') {
+        return '';
+    }
+    const name = sanitize(value, options);
+    return name === '.' || name === '..' ? '' : name;
+}
+
+/**
  * Strip the last file extension from a given file name. If there are multiple extensions, only the last is removed.
  * @param {string} filename The file name to remove the extension from.
  * @returns The file name, sans extension
@@ -697,43 +728,70 @@ export function generateTimestamp() {
 export function removeOldBackups(directory, prefix, limit = null) {
     const MAX_BACKUPS = limit ?? Number(getConfigValue('backups.common.numberOfBackups', 50, 'number'));
 
-    let files = fs.readdirSync(directory).filter(f => f.startsWith(prefix));
+    // A negative or non-numeric limit means "keep everything". Guard against it here
+    // as well, so a bad config value can never wipe the backup directory.
+    if (!Number.isFinite(MAX_BACKUPS) || MAX_BACKUPS < 0) {
+        return;
+    }
+
+    // Backup file names embed a zero-padded YYYYMMDD-HHmmss timestamp, so sorting
+    // by that suffix is equivalent to sorting by creation time. This avoids a
+    // statSync call per file on every single backup write.
+    // The strict pattern guarantees this function can never delete a file that is not
+    // a timestamped backup of this exact prefix, even if callers pass a short prefix.
+    const backupPattern = new RegExp(`^${escapeRegExp(prefix)}.*\\d{8}-\\d{6}\\.(?:json|jsonl)$`);
+    const files = fs.readdirSync(directory).filter(f => backupPattern.test(f));
     if (files.length > MAX_BACKUPS) {
-        files = files.map(f => path.join(directory, f));
-        files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);
+        files.sort((a, b) => getBackupTimestamp(b).localeCompare(getBackupTimestamp(a), 'en'));
 
-        while (files.length > MAX_BACKUPS) {
-            const oldest = files.shift();
-            if (!oldest) {
-                break;
+        for (const file of files.slice(MAX_BACKUPS)) {
+            try {
+                fs.unlinkSync(path.join(directory, file));
+            } catch (error) {
+                console.error(`Failed to remove old backup ${file}:`, error.message);
             }
-
-            fs.unlinkSync(oldest);
         }
     }
 }
 
 /**
- * Remove old backups without blocking the event loop.
- * @param {string} directory The root directory to remove backups from.
- * @param {string} prefix File prefix to filter backups by.
- * @param {number?} limit Maximum number of backups to keep. If null, the limit is determined by the `backups.common.numberOfBackups` config value.
+ * Apply timestamp-based retention to asynchronous chat backups, including
+ * the unique suffix used for pre-overwrite snapshots.
+ * @param {string} directory Backup directory
+ * @param {string} prefix Backup prefix
+ * @param {number?} limit Maximum number of backups to keep
  */
 export async function removeOldBackupsAsync(directory, prefix, limit = null) {
     const maxBackups = limit ?? Number(getConfigValue('backups.common.numberOfBackups', 50, 'number'));
-    let files = (await fs.promises.readdir(directory)).filter(file => file.startsWith(prefix));
-    if (files.length <= maxBackups) {
-        return;
+    if (!Number.isFinite(maxBackups) || maxBackups < 0) return;
+    const pattern = new RegExp(`^${escapeRegExp(prefix)}.*(\\d{8}-\\d{6})(?:-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?\\.jsonl$`);
+    const files = [];
+    for (const file of await fs.promises.readdir(directory)) {
+        const match = file.match(pattern);
+        if (match) files.push({ file, timestamp: match[1] });
     }
+    if (files.length <= maxBackups) return;
+    files.sort((a, b) => b.timestamp.localeCompare(a.timestamp, 'en'));
+    await Promise.all(files.slice(maxBackups).map(({ file }) => fs.promises.unlink(path.join(directory, file))));
+}
 
-    files = await Promise.all(files.map(async (file) => {
-        const filePath = path.join(directory, file);
-        const stats = await fs.promises.stat(filePath);
-        return { filePath, mtimeMs: stats.mtimeMs };
-    }));
-    files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+/**
+ * Escapes a string so it can be embedded in a regular expression as a literal.
+ * @param {string} value Raw string
+ * @returns {string} Escaped string
+ */
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-    await Promise.all(files.slice(0, files.length - maxBackups).map(file => fs.promises.unlink(file.filePath)));
+/**
+ * Extracts the sortable timestamp suffix from a backup file name.
+ * @param {string} fileName Backup file name
+ * @returns {string} Timestamp (YYYYMMDD-HHmmss) or the file name if it cannot be parsed
+ */
+function getBackupTimestamp(fileName) {
+    const match = fileName.match(/(\d{8}-\d{6})(?:\.[^.]+)?$/);
+    return match ? match[1] : fileName;
 }
 
 /**
@@ -839,6 +897,11 @@ export async function forwardFetchResponse(from, to, { transformErrorText } = {}
 
         from.body.on('end', function () {
             console.info('Streaming request finished');
+            to.end();
+        });
+
+        from.body.on('error', function (error) {
+            console.warn('Streaming request failed:', error?.message);
             to.end();
         });
     } else {
@@ -971,6 +1034,21 @@ export function trimV1(str) {
 }
 
 /**
+ * Checks whether a URL uses HTTPS and points to one of the given domains or their subdomains.
+ * @param {any} url URL to check
+ * @param {string[]} domains Allowed domains, e.g. `['example.com']`
+ * @returns {boolean} True if the URL is an HTTPS URL on an allowed domain
+ */
+export function isHttpsUrlOnDomain(url, domains) {
+    try {
+        const { protocol, hostname } = new URL(String(url));
+        return protocol === 'https:' && domains.some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Removes trailing slash from a string.
  * @param {string} str Input string
  * @returns {string} String with trailing slash removed
@@ -1051,6 +1129,15 @@ export function removeColorFormatting(text) {
  */
 export function getSeparator(n) {
     return '='.repeat(n);
+}
+
+/**
+ * Checks if a value can be used as one part of a host name, like a region or a deployment name.
+ * @param {any} value Value to check
+ * @returns {boolean} True if the value consists only of letters, digits and hyphens
+ */
+export function isValidHostLabel(value) {
+    return typeof value === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(value);
 }
 
 /**
@@ -1482,6 +1569,23 @@ export function isPathUnderParent(parentPath, childPath) {
 }
 
 /**
+ * Resolves a file inside a directory to its real location on disk, following links.
+ * @param {string} directoryPath Directory the file belongs to. May be a link itself.
+ * @param {string} relativePath Path of the file, relative to the directory
+ * @returns {{root: string, file: string}?} The real directory and the file path relative to it.
+ * Null if the file does not exist, or if its real location is not inside the directory.
+ */
+export function resolveFileInDirectory(directoryPath, relativePath) {
+    try {
+        const root = fs.realpathSync(directoryPath);
+        const file = fs.realpathSync(path.join(directoryPath, relativePath));
+        return isPathUnderParent(root, file) ? { root, file: path.relative(root, file) } : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Checks if the given request is a file URL.
  * @param {string | URL | Request} request The request to check
  * @return {boolean} Returns true if the request is a file URL, false otherwise
@@ -1681,6 +1785,22 @@ export function readFirstLine(filePath) {
             }
         });
     });
+}
+
+/** Types that a browser opens as a document of its own, with scripts. */
+const DOCUMENT_MIME_TYPES = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'text/xml', 'application/xml']);
+
+/**
+ * Sets the response headers for a file from a user's data folder.
+ * Files are served as the type their name says. A document among them runs as an origin of its own,
+ * both when opened directly and inside a frame. Displaying one as an image is not affected.
+ * @param {string} file File path
+ * @param {import('express').Response} response Response object
+ */
+export function setUserFileHeaders(file, response) {
+    if (DOCUMENT_MIME_TYPES.has(mime.lookup(file) || '')) {
+        response.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads');
+    }
 }
 
 /**
