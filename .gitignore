@@ -48,7 +48,8 @@ access.log
 /cache/
 public/css/user.css
 public/error/
-/plugins/
+/plugins/*
+!/plugins/package.json
 /data
 /default/scaffold
 public/scripts/extensions/third-party

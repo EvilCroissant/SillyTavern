@@ -6,7 +6,7 @@ LLM Frontend for Power Users
 
 Run `./start.sh` on Linux or macOS, or `Start.bat` on Windows. The default address is `http://127.0.0.1:8000`. Source checkouts use Cargo. The server ships with the browser assets and also runs as a standalone binary.
 
-[Build, configuration, desktop and Docker](rust/README.md) · [Native plugins](rust/PLUGINS.md)
+[Build, configuration, desktop and Docker](rust/README.md) · [Server plugins](rust/PLUGINS.md)
 
 ## Resources
 

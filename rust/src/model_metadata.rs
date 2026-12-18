@@ -19,7 +19,7 @@ use crate::{
 };
 
 const OPENROUTER_API: &str = "https://openrouter.ai/api/v1";
-const NANO_API: &str = "https://nano-gpt.com/api";
+use crate::model_compat::nanogpt_api;
 const OPENROUTER_KEY: &str = "api_key_openrouter";
 const NANO_KEY: &str = "api_key_nanogpt";
 
@@ -305,7 +305,7 @@ async fn nano_providers(
         .model_http
         .fetch(
             Method::GET,
-            &format!("{NANO_API}/models/{model}/providers"),
+            &format!("{}/models/{model}/providers", nanogpt_api(&app)),
             accept_json(),
             None,
         )
@@ -340,7 +340,7 @@ async fn nano_multimodal(Profile(app): Profile) -> MetadataResult<Json<Value>> {
         .model_http
         .fetch(
             Method::GET,
-            &format!("{NANO_API}/v1/models?detailed=true"),
+            &format!("{}/v1/models?detailed=true", nanogpt_api(&app)),
             HeaderMap::new(),
             None,
         )
@@ -374,7 +374,7 @@ async fn nano_embedding(Profile(app): Profile) -> MetadataResult<Response> {
         .model_http
         .fetch(
             Method::GET,
-            &format!("{NANO_API}/v1/embedding-models"),
+            &format!("{}/v1/embedding-models", nanogpt_api(&app)),
             headers,
             None,
         )
@@ -399,7 +399,12 @@ async fn nano_images(Profile(app): Profile) -> MetadataResult<Json<Value>> {
     headers.insert("x-api-key", header_value(&key)?);
     let response = app
         .model_http
-        .fetch(Method::GET, &format!("{NANO_API}/models"), headers, None)
+        .fetch(
+            Method::GET,
+            &format!("{}/models", nanogpt_api(&app)),
+            headers,
+            None,
+        )
         .await?;
     let data = successful_json(response).await?;
     let models = match &data["models"]["image"] {
@@ -441,8 +446,8 @@ async fn nano_credits(Profile(app): Profile) -> MetadataResult<Json<Value>> {
     let key = key(&app, NANO_KEY).await?;
     let mut headers = accept_json();
     headers.insert("x-api-key", header_value(&key)?);
-    let balance_url = format!("{NANO_API}/check-balance");
-    let usage_url = format!("{NANO_API}/subscription/v1/usage");
+    let balance_url = format!("{}/check-balance", nanogpt_api(&app));
+    let usage_url = format!("{}/subscription/v1/usage", nanogpt_api(&app));
     let (balance, usage) = tokio::join!(
         app.model_http
             .fetch(Method::POST, &balance_url, headers.clone(), None),

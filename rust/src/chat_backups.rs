@@ -245,7 +245,7 @@ async fn list(Profile(app): Profile) -> ApiResult<Response> {
 
 fn requested_backup(app: &App, body: &Value) -> Option<(String, PathBuf)> {
     let name = storage::sanitize_filename(body["name"].as_str()?);
-    if !name.starts_with(PREFIX) {
+    if !name.starts_with(PREFIX) || !name.ends_with(".jsonl") {
         return None;
     }
     let path = storage::path(&app.user_data.profile, &["backups", &name]).ok()?;

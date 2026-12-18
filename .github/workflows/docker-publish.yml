@@ -79,11 +79,21 @@ jobs:
         run: |
           set -euo pipefail
           image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
-          docker run --rm --entrypoint sh "$image" -ec 'test -z "$(command -v node)" && sillytavern-rebuild --version'
-          docker run -d --name tavern -p 127.0.0.1:8000:8000 "$image"
+          docker run --rm --entrypoint sh "$image" -ec 'if node --version 2>/dev/null; then exit 1; fi; sillytavern-rebuild --version'
+          docker run -d --name tavern -p 127.0.0.1:8000:8000 \
+            -e SILLYTAVERN_ENABLESERVERPLUGINS=true \
+            -v "$PWD/rust/tests/fixtures/plugin.cjs:/home/node/app/plugins/plugin.cjs:ro" \
+            -v "$PWD/package.json:/home/node/app/plugins/revision:ro" "$image"
           trap 'docker logs tavern; docker rm -f tavern' EXIT
           curl --fail --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/version
-          docker exec tavern sillytavern-rebuild --config-path /app/config/config.yaml --healthcheck
+          docker exec tavern sillytavern-rebuild --healthcheck
+          docker exec tavern node src/healthcheck.js
+          cookies="$RUNNER_TEMP/plugin-cookies.txt"
+          token=$(curl -fsS -c "$cookies" http://127.0.0.1:8000/csrf-token | jq -er .token)
+          curl -fsS -b "$cookies" -c "$cookies" -H "X-CSRF-Token: $token" --json '{"text":"hello"}' \
+            http://127.0.0.1:8000/api/plugins/fixture/echo/docker | \
+            jq -e '.word == "docker" and .body.text == "hello" and .handle == "default-user" and (.url | startswith("http://"))'
+          curl -fsS -b "$cookies" http://127.0.0.1:8000/api/plugins/fixture/session | jq -e '.marker == "written"'
 
       - name: Export image digest
         env:

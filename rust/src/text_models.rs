@@ -54,19 +54,25 @@ fn api_type(body: &Value) -> &str {
     body["api_type"].as_str().unwrap_or_default()
 }
 
-fn api_server(body: &Value) -> Result<String, FetchError> {
-    match body.get("api_server") {
-        Some(Value::String(server)) => Ok(server.replacen("localhost", "127.0.0.1", 1)),
-        Some(Value::Null) => Err(FetchError::unknown(
-            "Cannot read properties of null (reading 'indexOf')",
-        )),
-        None => Err(FetchError::unknown(
-            "Cannot read properties of undefined (reading 'indexOf')",
-        )),
-        _ => Err(FetchError::unknown(
-            "request.body.api_server.indexOf is not a function",
-        )),
-    }
+fn api_server(body: &Value) -> Option<String> {
+    let server = match api_type(body) {
+        "togetherai" => "https://api.together.xyz",
+        "infermaticai" => "https://api.totalgpt.ai",
+        "dreamgen" => "https://dreamgen.com",
+        "openrouter" => "https://openrouter.ai/api",
+        "featherless" => "https://api.featherless.ai/v1",
+        "mancer" => {
+            let url = trimmed(&body["api_server"]);
+            return crate::model_compat::https_on_domain(&url, &["mancer.tech"]).then_some(url);
+        }
+        _ => {
+            return body
+                .get("api_server")
+                .filter(|url| storage::truthy(url))
+                .map(trimmed);
+        }
+    };
+    Some(server.to_owned())
 }
 
 fn models_path(provider: &str) -> &str {
@@ -121,7 +127,10 @@ async fn models(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
 }
 
 async fn models_response(app: &AppState, body: &Value) -> Result<Response, FetchError> {
-    let server = api_server(body)?;
+    let Some(server) = api_server(body) else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
+    let server = server.replacen("localhost", "127.0.0.1", 1);
     let base = trim_v1(&server);
     let provider = api_type(body);
     let args = additional(app, body, base, "application/json").await?;
@@ -205,9 +214,6 @@ async fn models_response(app: &AppState, body: &Value) -> Result<Response, Fetch
 
 async fn props(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
     let body = body.map_or(Value::Null, |Json(body)| body);
-    if !storage::truthy(&body["api_server"]) {
-        return status(StatusCode::BAD_REQUEST);
-    }
     match model_props(&app, &body).await {
         Ok(response) => response,
         Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
@@ -215,7 +221,9 @@ async fn props(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
 }
 
 async fn model_props(app: &AppState, body: &Value) -> Result<Response, FetchError> {
-    let server = trimmed(&body["api_server"]);
+    let Some(server) = api_server(body) else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
     let base = trim_v1(&server);
     let mut endpoint = format!("{base}/props");
     let provider = api_type(body);
@@ -320,7 +328,10 @@ async fn generate(Profile(app): Profile, body: Option<Json<Value>>) -> Response 
 }
 
 async fn generate_response(app: &AppState, mut body: Value) -> Result<Response, FetchError> {
-    let server = api_server(&body)?;
+    let Some(server) = api_server(&body) else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
+    let server = server.replacen("localhost", "127.0.0.1", 1);
     body["api_server"] = json!(server);
     let base = trim_v1(&server);
     let provider = api_type(&body).to_owned();
@@ -587,7 +598,9 @@ async fn tabby_download(Profile(app): Profile, body: Option<Json<Value>>) -> Res
 }
 
 async fn tabby_download_response(app: &AppState, body: &Value) -> Result<Response, FetchError> {
-    let server = storage::string_coercion(body.get("api_server"));
+    let Some(server) = api_server(body) else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
     let base = server.strip_suffix('/').unwrap_or(&server);
     let args = additional(app, body, base, "application/json").await?;
     let permission = app

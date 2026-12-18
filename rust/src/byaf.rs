@@ -97,11 +97,10 @@ impl<'a> Byaf<'a> {
                     "_",
                 );
                 let label = if label.is_empty() { "alt" } else { &label };
-                let extension = Path::new(path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("png");
-                let target = numbered_file(&folder, label, extension)?;
+                let Some(extension) = image_extension(path) else {
+                    continue;
+                };
+                let target = numbered_file(&folder, label, &extension)?;
                 storage::atomic_write(&target, |output| output.write_all(&bytes))?;
             }
         }
@@ -132,11 +131,10 @@ impl<'a> Byaf<'a> {
                 entry.0.push(path.to_owned());
                 continue;
             }
-            let extension = Path::new(path)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("png");
-            let target = numbered_file(&folder, &format!("{filename}_bg"), extension)?;
+            let Some(extension) = image_extension(path) else {
+                continue;
+            };
+            let target = numbered_file(&folder, &format!("{filename}_bg"), &extension)?;
             storage::atomic_write(&target, |output| output.write_all(&bytes))?;
             let asset = target.file_name().and_then(|name| name.to_str()).unwrap();
             backgrounds.push((
@@ -196,6 +194,19 @@ impl<'a> Byaf<'a> {
         }
         Ok(avatar)
     }
+}
+
+fn image_extension(path: &str) -> Option<String> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "apng" | "avif" | "bmp" | "jfif"
+    )
+    .then_some(extension)
 }
 
 fn numbered_file(directory: &Path, base: &str, extension: &str) -> ApiResult<PathBuf> {

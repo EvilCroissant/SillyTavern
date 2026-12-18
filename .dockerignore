@@ -1,5 +1,16 @@
 **
 !Dockerfile
+!package.json
+!package-lock.json
+!plugins/
+!plugins/package.json
+!src/
+!src/middleware/
+!src/middleware/routeErrors.js
+!src/plugin-loader.js
+!src/constants.js
+!src/server-directory.js
+!src/server-events.js
 !docker/
 !docker/docker-entrypoint.sh
 !public/
@@ -7,7 +18,6 @@
 public/scripts/extensions/third-party/**
 !default/
 !default/**
-!src/
 !src/tokenizers/
 !src/tokenizers/**
 !rust/

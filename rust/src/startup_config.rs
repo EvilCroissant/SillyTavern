@@ -5,10 +5,110 @@ use std::{
 
 use serde_yaml::{Mapping, Value};
 
-use crate::{Args, catalog, storage};
+use crate::{Args, catalog};
+
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("disableThumbnails", "thumbnails.enabled"),
+    ("thumbnailsQuality", "thumbnails.quality"),
+    ("avatarThumbnailsPng", "thumbnails.format"),
+    ("disableChatBackup", "backups.chat.enabled"),
+    ("numberOfBackups", "backups.common.numberOfBackups"),
+    ("maxTotalChatBackups", "backups.chat.maxTotalBackups"),
+    (
+        "chatBackupThrottleInterval",
+        "backups.chat.throttleInterval",
+    ),
+    ("enableExtensions", "extensions.enabled"),
+    ("enableExtensionsAutoUpdate", "extensions.autoUpdate"),
+    (
+        "extras.disableAutoDownload",
+        "extensions.models.autoDownload",
+    ),
+    (
+        "extras.classificationModel",
+        "extensions.models.classification",
+    ),
+    ("extras.captioningModel", "extensions.models.captioning"),
+    ("extras.embeddingModel", "extensions.models.embedding"),
+    ("extras.speechToTextModel", "extensions.models.speechToText"),
+    ("extras.textToSpeechModel", "extensions.models.textToSpeech"),
+    ("minLogLevel", "logging.minLogLevel"),
+    ("cardsCacheCapacity", "performance.memoryCacheCapacity"),
+    ("autorun", "browserLaunch.enabled"),
+    ("autorunHostname", "browserLaunch.hostname"),
+    ("autorunPortOverride", "browserLaunch.port"),
+    ("avoidLocalhost", "browserLaunch.avoidLocalhost"),
+    ("autheliaAuth", "sso.autheliaAuth"),
+    ("authentikAuth", "sso.authentikAuth"),
+    (
+        "privateAddressWhitelist.enabled",
+        "privateAddressWhitelist.mode",
+    ),
+];
 
 pub fn environment_value(key: &str) -> Option<String> {
-    env::var(environment_key(key)).ok()
+    if let Ok(value) = env::var(environment_key(key)) {
+        return Some(value);
+    }
+    let &(old, _) = MIGRATIONS.iter().find(|(_, new)| *new == key)?;
+    let value = env::var(environment_key(old))
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    if old == "privateAddressWhitelist.enabled" {
+        return Some(value);
+    }
+    let value = match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => Value::String(value),
+    };
+    Some(as_text(&migrate_value(old, value)))
+}
+
+fn as_text(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
+}
+
+fn migrate_value(old: &str, value: Value) -> Value {
+    let enabled = !matches!(value, Value::Null | Value::Bool(false))
+        && value.as_str() != Some("")
+        && value.as_f64() != Some(0.0);
+    match old {
+        "disableThumbnails" | "disableChatBackup" | "extras.disableAutoDownload" => {
+            Value::Bool(!enabled)
+        }
+        "avatarThumbnailsPng" => Value::String(if enabled { "png" } else { "jpg" }.into()),
+        "cardsCacheCapacity" => Value::String(format!("{}mb", as_text(&value))),
+        "privateAddressWhitelist.enabled" => Value::String("auto".into()),
+        _ => value,
+    }
+}
+
+fn migrate_config(config: &mut Value) {
+    for &(old, new) in MIGRATIONS {
+        let mut keys = old.split('.');
+        let key = keys.next_back().unwrap();
+        let Some(map) = keys
+            .try_fold(&mut *config, |node, key| node.get_mut(key))
+            .and_then(Value::as_mapping_mut)
+        else {
+            continue;
+        };
+        let Some(value) = map.remove(key) else {
+            continue;
+        };
+        let mut target = &mut *config;
+        for part in new.split('.') {
+            if !target.is_mapping() {
+                *target = Value::Mapping(Mapping::new());
+            }
+            target = &mut target[part];
+        }
+        *target = migrate_value(old, value);
+    }
 }
 
 fn environment_key(key: &str) -> String {
@@ -133,52 +233,25 @@ fn load_file(path: &Path, default_path: &Path) -> io::Result<Value> {
         }
         Err(error) => return Err(error),
     };
-    let original = parse(&text, path)?;
-    let mut config = if original.is_null() {
-        Value::Mapping(Mapping::new())
-    } else {
-        original.clone()
-    };
-    let added = merge_defaults(&mut config, &defaults);
-    if !added {
-        return Ok(original);
+    // A mounted config may be read-only or shared with another release. Fill
+    // missing defaults in memory, preserving comments and unknown keys on disk.
+    let mut config = parse(&text, path)?;
+    if config.is_null() {
+        config = Value::Mapping(Mapping::new());
     }
-    let updated = fs::canonicalize(path).and_then(|target| {
-        let permissions = fs::metadata(&target)?.permissions();
-        storage::atomic_write(&target, |writer| {
-            serde_yaml::to_writer(writer, &config).map_err(io::Error::other)
-        })?;
-        fs::set_permissions(target, permissions)
-    });
-    if let Err(error) = updated {
-        eprintln!("Could not update config.yaml: {error}");
-        return parse(&fs::read_to_string(path)?, path);
-    }
+    migrate_config(&mut config);
+    merge_defaults(&mut config, &defaults);
     Ok(config)
 }
 
-fn has_leaf(value: &Value) -> bool {
-    match value {
-        Value::Mapping(map) => map.values().any(has_leaf),
-        Value::Null => false,
-        _ => true,
-    }
-}
-
-fn merge_defaults(config: &mut Value, defaults: &Value) -> bool {
-    match (config, defaults) {
-        (Value::Mapping(config), Value::Mapping(defaults)) => {
-            let mut added = false;
-            for (key, default) in defaults {
-                if let Some(existing) = config.get_mut(key) {
-                    added |= merge_defaults(existing, default);
-                } else {
-                    added |= has_leaf(default);
-                    config.insert(key.clone(), default.clone());
-                }
+fn merge_defaults(config: &mut Value, defaults: &Value) {
+    if let (Value::Mapping(config), Value::Mapping(defaults)) = (config, defaults) {
+        for (key, default) in defaults {
+            if let Some(existing) = config.get_mut(key) {
+                merge_defaults(existing, default);
+            } else {
+                config.insert(key.clone(), default.clone());
             }
-            added
         }
-        _ => false,
     }
 }

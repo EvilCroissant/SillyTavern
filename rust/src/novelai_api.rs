@@ -97,20 +97,14 @@ async fn generate(Profile(app): Profile, body: Option<Json<Value>>) -> Response 
             return status(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };
-    let model = body["model"].as_str().unwrap_or_default();
     let payload = text_payload(&body);
-    let base = if model.contains("kayra") || model.contains("erato") {
-        TEXT_NOVELAI
-    } else {
-        API_NOVELAI
-    };
     let streaming = storage::truthy(&body["streaming"]);
     let endpoint = if streaming {
         "generate-stream"
     } else {
         "generate"
     };
-    let url = format!("{base}/ai/{endpoint}");
+    let url = format!("{TEXT_NOVELAI}/ai/{endpoint}");
     let request_headers = auth_headers(&key);
 
     let result = app

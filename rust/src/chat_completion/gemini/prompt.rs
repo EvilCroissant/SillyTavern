@@ -129,11 +129,7 @@ pub(super) fn convert(
         {
             previous.merge(parts);
         } else {
-            turns.push(Turn {
-                role,
-                parts,
-                text_alias: None,
-            });
+            turns.push(Turn { role, parts });
         }
     }
     Ok(Prompt {
@@ -269,14 +265,12 @@ fn same_role(left: Option<&Value>, right: Option<&Value>) -> bool {
 struct Turn {
     role: Option<Value>,
     parts: Vec<Value>,
-    text_alias: Option<usize>,
 }
 
 impl Turn {
     fn merge(&mut self, parts: Vec<Value>) {
-        let mut first_text = self.parts.iter().position(|part| part["text"].is_string());
-        for part in parts {
-            let keep_separately = [
+        let structured = |part: &Value| {
+            [
                 "inlineData",
                 "functionCall",
                 "functionResponse",
@@ -284,33 +278,20 @@ impl Turn {
                 "mediaResolution",
             ]
             .iter()
-            .any(|key| storage::truthy(&part[*key]));
-            if storage::truthy(&part["text"]) {
-                if let Some(index) = first_text
-                    && let Value::String(combined) = &mut self.parts[index]["text"]
-                {
-                    combined.push_str("\n\n");
-                    combined.push_str(&storage::string_coercion(part.get("text")));
-                    if let Some(alias) = self.text_alias {
-                        self.parts[alias]["text"] = Value::String(combined.clone());
-                    }
-                } else {
-                    if part["text"].is_string() {
-                        first_text = Some(self.parts.len());
-                        if keep_separately {
-                            // Node inserts the same signed text block twice when no prior text exists.
-                            self.text_alias = Some(self.parts.len() + 1);
-                        }
-                    }
-                    if !keep_separately {
-                        self.parts.push(part);
-                        continue;
-                    }
-                    self.parts.push(part.clone());
-                }
-            }
-            if keep_separately {
+            .any(|key| storage::truthy(&part[*key]))
+        };
+        for part in parts {
+            if structured(&part) {
                 self.parts.push(part);
+            } else if storage::truthy(&part["text"]) {
+                if let Some(last) = self.parts.last_mut().filter(|last| !structured(last))
+                    && let Value::String(text) = &mut last["text"]
+                {
+                    text.push_str("\n\n");
+                    text.push_str(&storage::string_coercion(part.get("text")));
+                } else {
+                    self.parts.push(part);
+                }
             }
         }
     }

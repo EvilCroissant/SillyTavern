@@ -84,12 +84,7 @@ const OPENAI_SOURCES: &[(&str, &str, &str, &str)] = &[
         "https://{{MODEL}}.chutes.ai/v1",
         "chutes-qwen-qwen3-embedding-8b",
     ),
-    (
-        "nanogpt",
-        "api_key_nanogpt",
-        "https://nano-gpt.com/api/v1",
-        "text-embedding-3-small",
-    ),
+    ("nanogpt", "api_key_nanogpt", "", "text-embedding-3-small"),
     (
         "siliconflow",
         "api_key_siliconflow",
@@ -137,15 +132,26 @@ fn send_status(code: StatusCode) -> Response {
     status(code)
 }
 
-fn index_path(app: &App, collection_id: &str, source: &str, settings: &SourceSettings) -> PathBuf {
-    let mut path = app.user_data.profile.join("vectors");
-    for component in [source, collection_id, &settings.model] {
-        let component = storage::sanitize_filename(component);
-        if !component.is_empty() {
-            path.push(component);
-        }
+fn index_path(
+    app: &App,
+    collection_id: &str,
+    source: &str,
+    settings: &SourceSettings,
+) -> Result<PathBuf, VectorFailure> {
+    let source = storage::sanitize_filename(source);
+    let collection_id = storage::sanitize_filename(collection_id);
+    if source.is_empty() || collection_id.is_empty() {
+        return Err(VectorFailure::Ordinary(
+            "Vector source or collection ID is empty after sanitizing".into(),
+        ));
     }
-    path
+    Ok(app
+        .user_data
+        .profile
+        .join("vectors")
+        .join(source)
+        .join(collection_id)
+        .join(storage::sanitize_filename(&settings.model)))
 }
 
 fn empty_index() -> Value {
@@ -325,6 +331,7 @@ fn local_headers(app: &App, url: &str, key: &str) -> Result<HeaderMap, FetchErro
     let mut headers = headers("application/json");
     bearer(&mut headers, key)?;
     apply_request_overrides(app, url, &mut headers)?;
+    crate::model_compat::client_name_headers(&mut headers);
     Ok(headers)
 }
 
@@ -349,7 +356,14 @@ async fn openai_batch(
     };
     let base = settings.url_override.as_deref().unwrap_or(base);
     let base = if source == "chutes" && settings.url_override.is_none() {
+        if !crate::model_compat::valid_host_label(&model) {
+            return Err(FetchError::unknown(
+                "Model name is not valid for source chutes",
+            ));
+        }
         base.replace("{{MODEL}}", &model)
+    } else if source == "nanogpt" && settings.url_override.is_none() {
+        format!("{}/v1", crate::model_compat::nanogpt_api(app))
     } else {
         base.to_owned()
     };
@@ -781,7 +795,9 @@ async fn query(
         &source
     };
     let settings = source_settings(source, &body, &app);
-    let folder = index_path(&app, &collection, source, &settings);
+    let Ok(folder) = index_path(&app, &collection, source, &settings) else {
+        return send_status(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let result = async {
         let index = {
             let _guard = app.user_data.writes.lock().await;
@@ -860,7 +876,7 @@ async fn query_multi(
         let mut rows = Vec::new();
         let _guard = app.user_data.writes.lock().await;
         for collection in &collections {
-            let folder = index_path(&app, collection, source, &settings);
+            let folder = index_path(&app, collection, source, &settings)?;
             let index = ensure_index(&folder).await?;
             rows.extend(
                 query_items(&folder, &index, &vector, top_k)
@@ -923,7 +939,9 @@ async fn insert(
         &source
     };
     let settings = source_settings(source, &body, &app);
-    let folder = index_path(&app, &collection, source, &settings);
+    let Ok(folder) = index_path(&app, &collection, source, &settings) else {
+        return send_status(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let texts = items
         .iter()
         .map(|item| {
@@ -997,7 +1015,9 @@ async fn list(
         &source
     };
     let settings = source_settings(source, &body, &app);
-    let folder = index_path(&app, &collection, source, &settings);
+    let Ok(folder) = index_path(&app, &collection, source, &settings) else {
+        return send_status(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let result = async {
         let _guard = app.user_data.writes.lock().await;
         let index = ensure_index(&folder).await?;
@@ -1034,7 +1054,9 @@ async fn delete(
         &source
     };
     let settings = source_settings(source, &body, &app);
-    let folder = index_path(&app, &collection, source, &settings);
+    let Ok(folder) = index_path(&app, &collection, source, &settings) else {
+        return send_status(StatusCode::INTERNAL_SERVER_ERROR);
+    };
     let hashes = body["hashes"]
         .as_array()
         .unwrap()
@@ -1082,10 +1104,10 @@ async fn purge_all(Profile(app): Profile) -> Response {
 
 async fn purge(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
     let body = body.map_or_else(|| json!({}), |Json(body)| body);
-    if !js_truthy(&body["collectionId"]) {
+    let collection = storage::sanitize_filename(&field(&body, "collectionId"));
+    if collection.is_empty() {
         return send_status(StatusCode::BAD_REQUEST);
     }
-    let collection = storage::sanitize_filename(&field(&body, "collectionId"));
     let _guard = app.user_data.writes.lock().await;
     for source in SOURCES {
         let path = app

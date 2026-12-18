@@ -25,7 +25,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev
+          sudo apt-get install -y libssl-dev pkg-config cmake
       - name: Install Windows OpenSSL
         if: runner.os == 'Windows'
         run: |
@@ -34,13 +34,31 @@ jobs:
           "OPENSSL_STATIC=1" >> $env:GITHUB_ENV
       - name: Select Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Prepare Windows DLL paths for ort-sys
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # With Cargo 1.100's extra OUT_DIR component, ort-sys rc.12 places
+          # DirectML.dll under build/ and expects these two subdirectories.
+          foreach ($cargoProfile in 'debug', 'release') {
+            $build = Join-Path $env:GITHUB_WORKSPACE "rust/target/$cargoProfile/build"
+            New-Item -ItemType Directory -Force -Path "$build/examples", "$build/deps" | Out-Null
+            $build >> $env:GITHUB_PATH
+          }
+      - name: Install plugin test dependencies
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+          node node_modules/deno/install.cjs
       - name: Verify server
+        shell: bash
         run: |
           cargo +stable fmt --manifest-path rust/Cargo.toml --check
           cargo +stable clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
           cargo +stable test --locked --manifest-path rust/Cargo.toml
           cargo +stable build --locked --release --manifest-path rust/Cargo.toml
       - name: Verify desktop launcher
+        shell: bash
         run: |
           cargo +stable fmt --manifest-path rust/desktop/Cargo.toml --check
           cargo +stable clippy --locked --manifest-path rust/desktop/Cargo.toml --all-targets -- -D warnings

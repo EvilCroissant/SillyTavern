@@ -1,69 +1,69 @@
 # `develop` 历史路由盘点
 
-下表记录原始基准的具名路由。旧的 308 跳转已从 Rust 移除。动态注册及通配符的现行行为以 HTTP 测试为准。
+下表记录原始基准的具名路由。`legacy_routes.rs` 保留 50 条 308 跳转。动态注册及通配符的现行行为以 HTTP 测试为准。
 
-Baseline fcfe08ee7cd0262a7ea2348576598fb1217de961
+对照基准 `5ec19f42faafed4cb439d50d709625eeaa1e880c`
 
 | 方法 | 路径 | Node 来源 | Rust 路由映射 |
 | --- | --- | --- | --- |
 | `ANY` | `/User%20Avatars/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
-| `ANY` | `/api/content/import` | `308 → /api/content/importURL` | 已移除旧跳转 |
-| `ANY` | `/api/serpapi/search` | `308 → /api/search/serpapi` | 已移除旧跳转 |
-| `ANY` | `/api/serpapi/transcript` | `308 → /api/search/transcript` | 已移除旧跳转 |
-| `ANY` | `/api/serpapi/visit` | `308 → /api/search/visit` | 已移除旧跳转 |
+| `ANY` | `/api/content/import` | `308 → /api/content/importURL` | `legacy_routes.rs` |
+| `ANY` | `/api/serpapi/search` | `308 → /api/search/serpapi` | `legacy_routes.rs` |
+| `ANY` | `/api/serpapi/transcript` | `308 → /api/search/transcript` | `legacy_routes.rs` |
+| `ANY` | `/api/serpapi/visit` | `308 → /api/search/visit` | `legacy_routes.rs` |
 | `ANY` | `/assets/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
 | `ANY` | `/backgrounds/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
 | `ANY` | `/characters/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
-| `ANY` | `/createcharacter` | `308 → /api/characters/create` | 已移除旧跳转 |
-| `ANY` | `/creategroup` | `308 → /api/groups/create` | 已移除旧跳转 |
-| `ANY` | `/delbackground` | `308 → /api/backgrounds/delete` | 已移除旧跳转 |
-| `ANY` | `/delchat` | `308 → /api/chats/delete` | 已移除旧跳转 |
-| `ANY` | `/deletecharacter` | `308 → /api/characters/delete` | 已移除旧跳转 |
-| `ANY` | `/deletegroup` | `308 → /api/groups/delete` | 已移除旧跳转 |
-| `ANY` | `/deletegroupchat` | `308 → /api/chats/group/delete` | 已移除旧跳转 |
-| `ANY` | `/deletequickreply` | `308 → /api/quick-replies/delete` | 已移除旧跳转 |
-| `ANY` | `/deleteuseravatar` | `308 → /api/avatars/delete` | 已移除旧跳转 |
-| `ANY` | `/deleteworldinfo` | `308 → /api/worldinfo/delete` | 已移除旧跳转 |
-| `ANY` | `/downloadbackground` | `308 → /api/backgrounds/upload` | 已移除旧跳转 |
-| `ANY` | `/dupecharacter` | `308 → /api/characters/duplicate` | 已移除旧跳转 |
-| `ANY` | `/editcharacter` | `308 → /api/characters/edit` | 已移除旧跳转 |
-| `ANY` | `/editcharacterattribute` | `308 → /api/characters/edit-attribute` | 已移除旧跳转 |
-| `ANY` | `/editgroup` | `308 → /api/groups/edit` | 已移除旧跳转 |
-| `ANY` | `/editworldinfo` | `308 → /api/worldinfo/edit` | 已移除旧跳转 |
-| `ANY` | `/exportcharacter` | `308 → /api/characters/export` | 已移除旧跳转 |
-| `ANY` | `/exportchat` | `308 → /api/chats/export` | 已移除旧跳转 |
-| `ANY` | `/getallchatsofcharacter` | `308 → /api/characters/chats` | 已移除旧跳转 |
-| `ANY` | `/getbackgrounds` | `308 → /api/backgrounds/all` | 已移除旧跳转 |
-| `ANY` | `/getcharacters` | `308 → /api/characters/all` | 已移除旧跳转 |
-| `ANY` | `/getchat` | `308 → /api/chats/get` | 已移除旧跳转 |
-| `ANY` | `/getgroupchat` | `308 → /api/chats/group/get` | 已移除旧跳转 |
-| `ANY` | `/getgroups` | `308 → /api/groups/all` | 已移除旧跳转 |
-| `ANY` | `/getonecharacter` | `308 → /api/characters/get` | 已移除旧跳转 |
-| `ANY` | `/getstats` | `308 → /api/stats/get` | 已移除旧跳转 |
-| `ANY` | `/getuseravatars` | `308 → /api/avatars/get` | 已移除旧跳转 |
-| `ANY` | `/getworldinfo` | `308 → /api/worldinfo/get` | 已移除旧跳转 |
-| `ANY` | `/importcharacter` | `308 → /api/characters/import` | 已移除旧跳转 |
-| `ANY` | `/importchat` | `308 → /api/chats/import` | 已移除旧跳转 |
-| `ANY` | `/importgroupchat` | `308 → /api/chats/group/import` | 已移除旧跳转 |
-| `ANY` | `/importworldinfo` | `308 → /api/worldinfo/import` | 已移除旧跳转 |
-| `ANY` | `/listimgfiles/:folder` | `308 → /api/images/list/:folder` | 已移除旧跳转 |
+| `ANY` | `/createcharacter` | `308 → /api/characters/create` | `legacy_routes.rs` |
+| `ANY` | `/creategroup` | `308 → /api/groups/create` | `legacy_routes.rs` |
+| `ANY` | `/delbackground` | `308 → /api/backgrounds/delete` | `legacy_routes.rs` |
+| `ANY` | `/delchat` | `308 → /api/chats/delete` | `legacy_routes.rs` |
+| `ANY` | `/deletecharacter` | `308 → /api/characters/delete` | `legacy_routes.rs` |
+| `ANY` | `/deletegroup` | `308 → /api/groups/delete` | `legacy_routes.rs` |
+| `ANY` | `/deletegroupchat` | `308 → /api/chats/group/delete` | `legacy_routes.rs` |
+| `ANY` | `/deletequickreply` | `308 → /api/quick-replies/delete` | `legacy_routes.rs` |
+| `ANY` | `/deleteuseravatar` | `308 → /api/avatars/delete` | `legacy_routes.rs` |
+| `ANY` | `/deleteworldinfo` | `308 → /api/worldinfo/delete` | `legacy_routes.rs` |
+| `ANY` | `/downloadbackground` | `308 → /api/backgrounds/upload` | `legacy_routes.rs` |
+| `ANY` | `/dupecharacter` | `308 → /api/characters/duplicate` | `legacy_routes.rs` |
+| `ANY` | `/editcharacter` | `308 → /api/characters/edit` | `legacy_routes.rs` |
+| `ANY` | `/editcharacterattribute` | `308 → /api/characters/edit-attribute` | `legacy_routes.rs` |
+| `ANY` | `/editgroup` | `308 → /api/groups/edit` | `legacy_routes.rs` |
+| `ANY` | `/editworldinfo` | `308 → /api/worldinfo/edit` | `legacy_routes.rs` |
+| `ANY` | `/exportcharacter` | `308 → /api/characters/export` | `legacy_routes.rs` |
+| `ANY` | `/exportchat` | `308 → /api/chats/export` | `legacy_routes.rs` |
+| `ANY` | `/getallchatsofcharacter` | `308 → /api/characters/chats` | `legacy_routes.rs` |
+| `ANY` | `/getbackgrounds` | `308 → /api/backgrounds/all` | `legacy_routes.rs` |
+| `ANY` | `/getcharacters` | `308 → /api/characters/all` | `legacy_routes.rs` |
+| `ANY` | `/getchat` | `308 → /api/chats/get` | `legacy_routes.rs` |
+| `ANY` | `/getgroupchat` | `308 → /api/chats/group/get` | `legacy_routes.rs` |
+| `ANY` | `/getgroups` | `308 → /api/groups/all` | `legacy_routes.rs` |
+| `ANY` | `/getonecharacter` | `308 → /api/characters/get` | `legacy_routes.rs` |
+| `ANY` | `/getstats` | `308 → /api/stats/get` | `legacy_routes.rs` |
+| `ANY` | `/getuseravatars` | `308 → /api/avatars/get` | `legacy_routes.rs` |
+| `ANY` | `/getworldinfo` | `308 → /api/worldinfo/get` | `legacy_routes.rs` |
+| `ANY` | `/importcharacter` | `308 → /api/characters/import` | `legacy_routes.rs` |
+| `ANY` | `/importchat` | `308 → /api/chats/import` | `legacy_routes.rs` |
+| `ANY` | `/importgroupchat` | `308 → /api/chats/group/import` | `legacy_routes.rs` |
+| `ANY` | `/importworldinfo` | `308 → /api/worldinfo/import` | `legacy_routes.rs` |
+| `ANY` | `/listimgfiles/:folder` | `308 → /api/images/list/:folder` | `legacy_routes.rs` |
 | `ANY` | `/proxy/:url(*)` | `src/server-main.js` | 有同名注册 |
-| `ANY` | `/recreatestats` | `308 → /api/stats/recreate` | 已移除旧跳转 |
-| `ANY` | `/renamebackground` | `308 → /api/backgrounds/rename` | 已移除旧跳转 |
-| `ANY` | `/renamecharacter` | `308 → /api/characters/rename` | 已移除旧跳转 |
-| `ANY` | `/renamechat` | `308 → /api/chats/rename` | 已移除旧跳转 |
-| `ANY` | `/savechat` | `308 → /api/chats/save` | 已移除旧跳转 |
-| `ANY` | `/savegroupchat` | `308 → /api/chats/group/save` | 已移除旧跳转 |
-| `ANY` | `/savemovingui` | `308 → /api/moving-ui/save` | 已移除旧跳转 |
-| `ANY` | `/savequickreply` | `308 → /api/quick-replies/save` | 已移除旧跳转 |
-| `ANY` | `/savetheme` | `308 → /api/themes/save` | 已移除旧跳转 |
+| `ANY` | `/recreatestats` | `308 → /api/stats/recreate` | `legacy_routes.rs` |
+| `ANY` | `/renamebackground` | `308 → /api/backgrounds/rename` | `legacy_routes.rs` |
+| `ANY` | `/renamecharacter` | `308 → /api/characters/rename` | `legacy_routes.rs` |
+| `ANY` | `/renamechat` | `308 → /api/chats/rename` | `legacy_routes.rs` |
+| `ANY` | `/savechat` | `308 → /api/chats/save` | `legacy_routes.rs` |
+| `ANY` | `/savegroupchat` | `308 → /api/chats/group/save` | `legacy_routes.rs` |
+| `ANY` | `/savemovingui` | `308 → /api/moving-ui/save` | `legacy_routes.rs` |
+| `ANY` | `/savequickreply` | `308 → /api/quick-replies/save` | `legacy_routes.rs` |
+| `ANY` | `/savetheme` | `308 → /api/themes/save` | `legacy_routes.rs` |
 | `ANY` | `/scripts/extensions/third-party/*` | `src/users.js` | `extensions/assets.rs` 读取全局与用户扩展 |
-| `ANY` | `/updatestats` | `308 → /api/stats/update` | 已移除旧跳转 |
-| `ANY` | `/uploadimage` | `308 → /api/images/upload` | 已移除旧跳转 |
-| `ANY` | `/uploaduseravatar` | `308 → /api/avatars/upload` | 已移除旧跳转 |
+| `ANY` | `/updatestats` | `308 → /api/stats/update` | `legacy_routes.rs` |
+| `ANY` | `/uploadimage` | `308 → /api/images/upload` | `legacy_routes.rs` |
+| `ANY` | `/uploaduseravatar` | `308 → /api/avatars/upload` | `legacy_routes.rs` |
 | `ANY` | `/user/files/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
 | `ANY` | `/user/images/*` | `src/users.js` | `catalog.rs` 通配资源路径 |
-| `ANY` | `/v2/editcharacterattribute` | `308 → /api/characters/merge-attributes` | 已移除旧跳转 |
+| `ANY` | `/v2/editcharacterattribute` | `308 → /api/characters/merge-attributes` | `legacy_routes.rs` |
 | `GET` | `/` | `src/server-main.js` | 有同名注册 |
 | `GET` | `/api/data-maid/view` | `src/endpoints/data-maid.js` | 有同名注册 |
 | `GET` | `/api/extensions/discover` | `src/endpoints/extensions.js` | 有同名注册 |
@@ -414,3 +414,8 @@ Baseline fcfe08ee7cd0262a7ea2348576598fb1217de961
 | `POST` | `/api/worldinfo/get` | `src/endpoints/worldinfo.js` | `worldinfo.rs` 共用 GET 与 POST 路径 |
 | `POST` | `/api/worldinfo/import` | `src/endpoints/worldinfo.js` | 有同名注册 |
 | `POST` | `/api/worldinfo/list` | `src/endpoints/worldinfo.js` | 有同名注册 |
+| `POST` | `/api/provider-request/send` | `src/endpoints/provider-request.js` | `provider_request.rs` |
+| `POST` | `/api/speech/fish-audio/voices` | `src/endpoints/fish-audio.js` | `fish_audio.rs` |
+| `POST` | `/api/speech/fish-audio/synthesize` | `src/endpoints/fish-audio.js` | `fish_audio.rs` |
+| `POST` | `/api/sd/custom-openai/models` | `src/endpoints/stable-diffusion.js` | `custom_images.rs` |
+| `POST` | `/api/sd/custom-openai/generate` | `src/endpoints/stable-diffusion.js` | `custom_images.rs` |

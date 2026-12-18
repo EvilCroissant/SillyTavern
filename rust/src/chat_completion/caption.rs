@@ -131,7 +131,10 @@ async fn caption_response(
         "pollinations" if anonymous => "https://text.pollinations.ai/v1/chat/completions".into(),
         "pollinations" => "https://gen.pollinations.ai/v1/chat/completions".into(),
         "moonshot" if !reverse => "https://api.moonshot.ai/v1/chat/completions".into(),
-        "nanogpt" => "https://nano-gpt.com/api/v1/chat/completions".into(),
+        "nanogpt" => format!(
+            "{}/v1/chat/completions",
+            crate::model_compat::nanogpt_api(app)
+        ),
         "chutes" => "https://llm.chutes.ai/v1/chat/completions".into(),
         "electronhub" => "https://api.electronhub.ai/v1/chat/completions".into(),
         "zai" if !reverse && body["zai_endpoint"] == "coding" => {
@@ -168,13 +171,7 @@ async fn caption_response(
     if kind == "custom" {
         custom::merge_headers(&mut headers, &body["custom_include_headers"])?;
     }
-    let backend = if managed.is_none() {
-        body["api_type"].as_str().unwrap_or_default()
-    } else {
-        ""
-    };
-    let mut headers: HeaderMap =
-        provider_headers(app, backend, &url, body["secret_id"].as_str(), headers).await?;
+    let mut headers: HeaderMap = provider_headers(app, "", &url, None, headers).await?;
     if let Some(auth) = managed {
         auth.insert(&mut headers)?;
     }

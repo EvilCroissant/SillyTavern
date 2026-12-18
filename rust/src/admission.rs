@@ -53,6 +53,7 @@ struct Attempt {
 }
 
 struct Forwarded {
+    trusted: Option<TrustedPeers>,
     real: bool,
     cloudflare: bool,
     forwarded: bool,
@@ -158,6 +159,7 @@ fn bridge_gateway(routes: &str, interfaces: &Path) -> Option<Ipv4Addr> {
 
 impl Admission {
     pub async fn from_config(
+        root: &Path,
         config: &serde_yaml::Value,
         errors: &Path,
         listen: bool,
@@ -204,7 +206,15 @@ impl Admission {
         };
         let whitelist = if whitelist_enabled {
             let defaults = json!(["::1", "127.0.0.1"]);
-            let entries = catalog::config_json(config, "whitelist", defaults.clone());
+            let entries = match fs::read_to_string(root.join("whitelist.txt")) {
+                Ok(text) => json!(
+                    text.lines()
+                        .filter(|s| !s.is_empty())
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                ),
+                Err(_) => catalog::config_json(config, "whitelist", defaults.clone()),
+            };
             let mut rules: Vec<_> = entries
                 .as_array()
                 .into_iter()
@@ -239,6 +249,21 @@ impl Admission {
             forwarded_whitelist: bool_value("enableForwardedWhitelist", false),
             prefer_real_ip: bool_value("rateLimiting.preferRealIpHeader", false),
             forwarded: Forwarded {
+                trusted: bool_value("forwardedHeaders.requireTrustedProxy", false).then(|| {
+                    let entries = catalog::config_json(
+                        config,
+                        "forwardedHeaders.trustedProxies",
+                        json!(["::1", "127.0.0.1"]),
+                    );
+                    if entries
+                        .as_array()
+                        .is_some_and(|values| values.iter().any(|v| v == "*"))
+                    {
+                        TrustedPeers::new(&json!(["0.0.0.0/0", "::/0"]))
+                    } else {
+                        TrustedPeers::new(&entries)
+                    }
+                }),
                 real: bool_value("forwardedHeaders.xRealIp", true),
                 cloudflare: bool_value("forwardedHeaders.cfConnectingIp", false),
                 forwarded: bool_value("forwardedHeaders.xForwardedFor", true),
@@ -259,17 +284,23 @@ impl Admission {
         })
     }
     pub fn rate_key(&self, request: &Request) -> String {
+        let client = peer_ip(request);
         rate_key(
-            peer_ip(request),
+            client,
             self.forwarded
-                .ip(request.headers())
+                .ip(request.headers(), client)
                 .filter(|_| self.prefer_real_ip),
         )
     }
 }
 
 impl Forwarded {
-    fn ip<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+    fn ip<'a>(&self, headers: &'a HeaderMap, client: Option<IpAddr>) -> Option<&'a str> {
+        if let Some(trusted) = &self.trusted
+            && !trusted.contains(client?)
+        {
+            return None;
+        }
         for (enabled, name) in [
             (self.real, "x-real-ip"),
             (self.cloudflare, "cf-connecting-ip"),
@@ -282,11 +313,15 @@ impl Forwarded {
                     .filter(|value| !value.is_empty())
             {
                 return if name == "x-forwarded-for" {
-                    value
-                        .split(',')
-                        .next()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
+                    let mut chain = value.split(',').map(str::trim).filter(|ip| !ip.is_empty());
+                    if let Some(trusted) = &self.trusted {
+                        let first = chain.clone().next();
+                        chain
+                            .rfind(|ip| !parse_exact_ip(ip).is_some_and(|ip| trusted.contains(ip)))
+                            .or(first)
+                    } else {
+                        chain.next()
+                    }
                 } else {
                     Some(value)
                 };
@@ -299,7 +334,7 @@ impl Forwarded {
 pub async fn middleware(State(app): State<AppState>, request: Request, next: Next) -> Response {
     let rules = &app.admission;
     let client = peer_ip(&request);
-    let forwarded = rules.forwarded.ip(request.headers());
+    let forwarded = rules.forwarded.ip(request.headers(), client);
     if let Some(basic) = &rules.basic {
         let result = if let Some((username, password)) = basic_credentials(request.headers()) {
             let key = rate_key(client, forwarded.filter(|_| rules.prefer_real_ip));

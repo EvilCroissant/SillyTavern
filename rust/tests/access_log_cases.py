@@ -24,7 +24,7 @@ def compare_access_log(node_args, rust_args, baseline, temp, env):
         "2000-01-01T00:00:00.000Z old address",
         "127.0.0.1 readiness",
         "127.0.0.1 (forwarded: 192.0.2.1) real address",
-        "127.0.0.1 (forwarded: 192.0.2.2) forwarded address",
+        "127.0.0.1 (forwarded: 192.0.2.3) forwarded address",
     ]
     timestamp = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ")
     launch_env = env | {

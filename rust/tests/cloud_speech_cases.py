@@ -174,28 +174,30 @@ def compare_cloud_speech(node_args, rust_args, baseline, temp, env):
                                                "disable_markdown_filter": True,
                                                "cache_config": {"use_cache": True, "text_type": 1},
                                            }, separators=(",", ":"))}}
-            local_volc = upstream(None, VOLCENGINE_PATH, method="POST", body=volc_request)
             https_volc = upstream(VOLCENGINE_HOST, VOLCENGINE_PATH, method="POST", body=volc_request)
             replies[VOLCENGINE_HOST, VOLCENGINE_PATH] = (503, {"X-Tt-Logid": "fixture-log"}, b"temporarily unavailable")
             check("Volcengine uses the default URL and returns the upstream log ID", VOLCENGINE, volc_body,
                   500, "TTS Generation Failed: Service Unavailable", https_volc, log_id="fixture-log")
-            local_replies[VOLCENGINE_PATH] = (200, {}, (
-                b'\xef\xbb', b'\xbf{"code":0,"data":"/wA=', 0.01,
-                b'"}\r\nignored line\n{"code":0,"message":"\xe8\xaf', b'\xad","data":"AQI"}\n',
-                b'{"code":20000000,"data":"Aw=="}',
+            check("Volcengine rejects an HTTP URL outside its domains", VOLCENGINE,
+                  volc_body | {"provider_endpoint": local + VOLCENGINE_PATH}, 400,
+                  "Volcengine endpoint must be an HTTPS URL on a Volcengine domain")
+            replies[VOLCENGINE_HOST, VOLCENGINE_PATH] = (200, {}, (
+                b'\xef\xbb\xbf{"code":0,"data":"/wA="}\r\nignored line\n'
+                b'{"code":0,"message":"\xe8\xaf\xad","data":"AQI"}\n'
+                b'{"code":20000000,"data":"Aw=="}'
             ))
             check("Volcengine joins streamed audio with a final unterminated line", VOLCENGINE,
-                  volc_body | {"provider_endpoint": local + VOLCENGINE_PATH}, 200,
-                  b"\xff\x00\x01\x02\x03", local_volc, media=audio_type)
-            local_replies[VOLCENGINE_PATH] = (200, {}, b'{"code":300,"message":"quota"}\n')
+                  volc_body | {"provider_endpoint": "https://" + VOLCENGINE_HOST + VOLCENGINE_PATH}, 200,
+                  b"\xff\x00\x01\x02\x03", https_volc, media=audio_type)
+            replies[VOLCENGINE_HOST, VOLCENGINE_PATH] = (200, {}, b'{"code":300,"message":"quota"}\n')
             check("Volcengine rejects an upstream stream error", VOLCENGINE,
-                  volc_body | {"provider_endpoint": local + VOLCENGINE_PATH}, 500,
-                  "TTS Generation Failed: Volcengine TTS stream line code 300, quota", local_volc)
-            local_replies[VOLCENGINE_PATH] = (200, {}, b'{"code":')
+                  volc_body | {"provider_endpoint": "https://" + VOLCENGINE_HOST + VOLCENGINE_PATH}, 500,
+                  "TTS Generation Failed: Volcengine TTS stream line code 300, quota", https_volc)
+            replies[VOLCENGINE_HOST, VOLCENGINE_PATH] = (200, {}, b'{"code":')
             check("Volcengine rejects incomplete final JSON", VOLCENGINE,
-                  volc_body | {"provider_endpoint": local + VOLCENGINE_PATH}, 500,
+                  volc_body | {"provider_endpoint": "https://" + VOLCENGINE_HOST + VOLCENGINE_PATH}, 500,
                   "TTS Generation Failed: Error parsing final Volcengine TTS stream line: SyntaxError: Unexpected end of JSON input",
-                  local_volc)
+                  https_volc)
 
             models = upstream(POLLINATIONS_HOST, MODELS_PATH)
             replies[POLLINATIONS_HOST, MODELS_PATH] = (200, {}, [

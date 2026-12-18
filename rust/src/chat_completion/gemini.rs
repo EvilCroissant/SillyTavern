@@ -99,6 +99,9 @@ async fn media_endpoint(
     let root = root(body, is_vertex);
     let base = without_trailing_slash(&root);
     if is_vertex {
+        if !vertex::valid_region(body) {
+            return Err(FetchError::unknown("Vertex AI region is not valid."));
+        }
         let auth = vertex::Auth::load(app, body).await?;
         let (url, headers) = auth.endpoint(app, body, base, &action, false, true).await?;
         Ok(MediaEndpoint {
@@ -257,14 +260,17 @@ pub(super) async fn generate(app: &AppState, mut body: Value) -> Result<Response
     }
     let model = storage::string_coercion(body.get("model"));
     let stream = storage::truthy(&body["stream"]);
-    let payload = config::payload(app, &mut body, &model, is_vertex)?;
+    let mut payload = config::payload(app, &mut body, &model, is_vertex)?;
     let action = if stream {
         "streamGenerateContent"
     } else {
         "generateContent"
     };
     let action = format!("{model}:{action}");
-    let (url, headers) = if let Some(auth) = vertex_auth {
+    let (url, mut headers) = if let Some(auth) = vertex_auth {
+        if !vertex::valid_region(&body) {
+            return Ok(json_error(StatusCode::BAD_REQUEST));
+        }
         match auth
             .endpoint(app, &body, base, &action, stream, false)
             .await
@@ -285,6 +291,7 @@ pub(super) async fn generate(app: &AppState, mut body: Value) -> Result<Response
             headers("application/json"),
         )
     };
+    super::additional::apply(&body, &mut payload, &mut headers)?;
     Ok(
         send_generation(app, &url, headers, payload, stream, is_vertex)
             .await

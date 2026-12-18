@@ -35,7 +35,7 @@ async fn get_sprites(Profile(app): Profile, Query(query): Query<SpriteQuery>) ->
     let Some(directory) = sprites_directory(&app, &name) else {
         return Json(Vec::<Value>::new()).into_response();
     };
-    match storage::blocking(move || list_sprites(&directory, &name)).await {
+    match storage::blocking(move || list_sprites(&directory, &app.user_data.profile)).await {
         Ok(sprites) => Json(sprites).into_response(),
         Err(error) => {
             eprintln!("{}", error.1);
@@ -44,12 +44,18 @@ async fn get_sprites(Profile(app): Profile, Query(query): Query<SpriteQuery>) ->
     }
 }
 
-fn list_sprites(directory: &Path, name: &str) -> crate::ApiResult<Vec<Value>> {
+fn list_sprites(directory: &Path, profile: &Path) -> crate::ApiResult<Vec<Value>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
+    let relative = directory
+        .strip_prefix(profile)
+        .map_err(crate::ApiError::internal)?;
+    let relative = relative
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
     let mut sprites = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -73,13 +79,24 @@ fn list_sprites(directory: &Path, name: &str) -> crate::ApiResult<Vec<Value>> {
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_lowercase();
-        let label = stem.split(['-', '.']).next().unwrap_or(&stem);
-        sprites.push(json!({
-            "label": label,
-            "path": format!("/characters/{name}/{filename}?t={timestamp}"),
-        }));
+        let label = stem
+            .char_indices()
+            .skip(1)
+            .find(|(_, ch)| matches!(ch, '-' | '.'))
+            .map_or(&stem[..], |(index, _)| &stem[..index]);
+        let path = format!("/{relative}/{filename}")
+            .replace('#', "%23")
+            .replace('?', "%3F");
+        sprites.push((
+            filename,
+            json!({
+                "label": label,
+                "path": format!("{path}?t={timestamp}"),
+            }),
+        ));
     }
-    Ok(sprites)
+    sprites.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(sprites.into_iter().map(|(_, item)| item).collect())
 }
 
 async fn delete_sprite(Profile(app): Profile, body: Option<Json<Value>>) -> Response {

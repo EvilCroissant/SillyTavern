@@ -30,6 +30,45 @@ pub fn encode_uri_component(value: &str) -> String {
     result
 }
 
+pub fn valid_host_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub fn https_on_domain(url: &str, domains: &[&str]) -> bool {
+    Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed.domain().is_some_and(|host| {
+                domains.iter().any(|domain| {
+                    host == *domain
+                        || host
+                            .strip_suffix(domain)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            })
+    })
+}
+
+pub fn nanogpt_api(app: &App) -> &'static str {
+    if catalog::config_bool(&app.config, "nanogpt.useDirectApi", false) {
+        "https://api.nano-gpt.com/api"
+    } else {
+        "https://nano-gpt.com/api"
+    }
+}
+
+pub fn client_name_headers(headers: &mut HeaderMap) {
+    for name in ["user-agent", "x-title"] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static("SillyTavern"));
+    }
+}
+
 pub fn trim_v1(base: &str) -> &str {
     let base = base.strip_suffix('/').unwrap_or(base);
     base.strip_suffix("/v1").unwrap_or(base)
@@ -146,6 +185,7 @@ pub async fn provider_headers(
         }
     }
     apply_request_overrides(app, destination, &mut headers)?;
+    client_name_headers(&mut headers);
     Ok(headers)
 }
 

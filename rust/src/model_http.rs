@@ -25,6 +25,12 @@ pub struct ModelHttp {
     native: reqwest::Client,
 }
 
+enum Redirects<'a> {
+    Follow,
+    Reject,
+    Whitelisted(&'a Value),
+}
+
 struct Proxy {
     http: Result<reqwest::Client, reqwest::Error>,
     https: Result<reqwest::Client, reqwest::Error>,
@@ -118,31 +124,42 @@ impl ModelHttp {
         let prefer_ipv6 = args
             .dns_prefer_ipv6
             .unwrap_or_else(|| catalog::config_bool(config, "dnsPreferIPv6", false));
-        let filter =
-            catalog::config_bool(config, "privateAddressWhitelist.enabled", false).then(|| {
-                Arc::new(PrivateFilter {
-                    allow: TrustedPeers::new(&catalog::config_json(
-                        config,
-                        "privateAddressWhitelist.allowedRanges",
-                        json!(["127.0.0.0/8", "::1/128"]),
-                    )),
-                    log_allowed: catalog::config_bool(
-                        config,
-                        "privateAddressWhitelist.log.allowedRequests",
-                        false,
-                    ),
-                    log_blocked: catalog::config_bool(
-                        config,
-                        "privateAddressWhitelist.log.blockedRequests",
-                        true,
-                    ),
-                    allow_unresolved: catalog::config_bool(
-                        config,
-                        "privateAddressWhitelist.allowUnresolvedHosts",
-                        false,
-                    ),
-                })
-            });
+        let mode = catalog::config_json(config, "privateAddressWhitelist.mode", Value::Null);
+        let filter_enabled = match mode.as_str().map(str::trim) {
+            _ if mode.is_null() => {
+                catalog::config_bool(config, "privateAddressWhitelist.enabled", false)
+            }
+            Some(value) if value.is_empty() || value.eq_ignore_ascii_case("auto") => {
+                args.listen
+                    .unwrap_or_else(|| catalog::config_bool(config, "listen", false))
+                    || catalog::config_bool(config, "enableUserAccounts", false)
+            }
+            _ => catalog::config_bool(config, "privateAddressWhitelist.mode", false),
+        };
+        let filter = filter_enabled.then(|| {
+            Arc::new(PrivateFilter {
+                allow: TrustedPeers::new(&catalog::config_json(
+                    config,
+                    "privateAddressWhitelist.allowedRanges",
+                    json!(["127.0.0.0/8", "::1/128"]),
+                )),
+                log_allowed: catalog::config_bool(
+                    config,
+                    "privateAddressWhitelist.log.allowedRequests",
+                    false,
+                ),
+                log_blocked: catalog::config_bool(
+                    config,
+                    "privateAddressWhitelist.log.blockedRequests",
+                    true,
+                ),
+                allow_unresolved: catalog::config_bool(
+                    config,
+                    "privateAddressWhitelist.allowUnresolvedHosts",
+                    false,
+                ),
+            })
+        });
         let extra_roots = extra_root_certificates();
         let prefer_ipv6 = prefer_ipv6 && cfg!(target_os = "windows");
         let resolver = (filter.is_some() || prefer_ipv6).then(|| {
@@ -229,11 +246,65 @@ impl ModelHttp {
 
     pub async fn fetch_with_redirect(
         &self,
+        method: Method,
+        destination: &str,
+        headers: HeaderMap,
+        body: Option<Bytes>,
+        follow: bool,
+    ) -> Result<Response, FetchError> {
+        let policy = if follow {
+            Redirects::Follow
+        } else {
+            Redirects::Reject
+        };
+        self.fetch_inner(method, destination, headers, body, policy)
+            .await
+    }
+
+    pub async fn fetch_whitelisted(
+        &self,
+        destination: &str,
+        domains: &Value,
+    ) -> Result<Response, FetchError> {
+        self.fetch_inner(
+            Method::GET,
+            destination,
+            HeaderMap::new(),
+            None,
+            Redirects::Whitelisted(domains),
+        )
+        .await
+    }
+
+    pub async fn fetch_untrusted(&self, destination: &str) -> Result<Response, FetchError> {
+        let filter = Arc::new(PrivateFilter {
+            allow: TrustedPeers::new(&json!([])),
+            log_allowed: false,
+            log_blocked: true,
+            allow_unresolved: false,
+        });
+        let resolver = ModelDns {
+            filter: Some(filter.clone()),
+            prefer_ipv6: false,
+        };
+        let mut client = self.clone();
+        client.direct = client_builder(false, &extra_root_certificates())
+            .dns_resolver(Arc::new(resolver))
+            .build()
+            .map_err(|error| FetchError::unknown(error.to_string()))?;
+        client.filter = Some(filter);
+        client
+            .fetch(Method::GET, destination, HeaderMap::new(), None)
+            .await
+    }
+
+    async fn fetch_inner(
+        &self,
         mut method: Method,
         destination: &str,
         mut headers: HeaderMap,
         mut body: Option<Bytes>,
-        follow: bool,
+        policy: Redirects<'_>,
     ) -> Result<Response, FetchError> {
         let mut url = Url::parse(destination).map_err(|_| FetchError::unknown("Invalid URL"))?;
         for hops in 0..=20 {
@@ -246,6 +317,18 @@ impl ModelHttp {
                 return Err(FetchError::unknown(
                     "Request cannot be constructed from a URL that includes credentials",
                 ));
+            }
+            if let Redirects::Whitelisted(domains) = policy {
+                let host = url.host_str().unwrap_or_default();
+                if hops > 5
+                    || !domains
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|domain| domain == host))
+                {
+                    return Err(FetchError::unknown(
+                        "Download redirect exceeds the import policy",
+                    ));
+                }
             }
             let client =
                 if let Some(proxy) = self.proxy.as_ref().filter(|proxy| !proxy.bypasses(&url)) {
@@ -279,10 +362,14 @@ impl ModelHttp {
                 .await
                 .map_err(|error| FetchError::transport(error, &url))?;
             let status = response.status();
-            if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let redirect = match policy {
+                Redirects::Whitelisted(_) => status.is_redirection(),
+                _ => matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308),
+            };
+            if !redirect {
                 return Ok(response);
             }
-            if !follow {
+            if matches!(policy, Redirects::Reject) {
                 return Err(FetchError::unknown(format!(
                     "uri requested responds with a redirect, redirect mode is set to error: {url}"
                 )));

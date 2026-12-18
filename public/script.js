@@ -342,14 +342,20 @@ export {
 
 /**
  * Wait for page to load before continuing the app initialization.
+ * Not a top-level await: modules evaluated after this one in the import cycle
+ * (e.g. power-user.js) would wait on it, and WebKit may then run the ready
+ * handler below before they initialize, throwing a TDZ ReferenceError.
+ * @returns {Promise<void>}
  */
-await new Promise((resolve) => {
-    if (document.readyState === 'complete') {
-        resolve();
-    } else {
-        window.addEventListener('load', resolve);
-    }
-});
+function waitForPageLoad() {
+    return new Promise((resolve) => {
+        if (document.readyState === 'complete') {
+            resolve();
+        } else {
+            window.addEventListener('load', () => resolve(), { once: true });
+        }
+    });
+}
 
 // Configure toast library:
 toastr.options = {
@@ -424,6 +430,20 @@ export let swipeState = SWIPE_STATE.NONE;
 let chatSaveTimeout;
 let importFlashTimeout;
 export let isChatSaving = false;
+/** Set when a chat could not be loaded. The page reloads next, and until then its chat must not be saved. */
+export let chatLoadFailed = false;
+/**
+ * Set while a chat load has emptied the chat and not yet replaced it with the loaded messages.
+ * A save in that time would replace the chat file with an empty or partial chat.
+ */
+export let isChatLoading = false;
+let chatLoadCount = 0;
+/**
+ * Set while another character is selected for a moment, as /ask does. The chat in memory still belongs to the
+ * character selected before, so a save in that time would write it into the other character's chat file.
+ */
+let areChatSavesPaused = false;
+let chatOpenCount = 0;
 let firstRun = false;
 export let settingsReady = false;
 /**
@@ -914,24 +934,23 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
     }
 
     if (selected_group || String(this_chid) !== String(id)) {
-        const previousChatState = captureChatState();
-
         //if clicked on a different character from what was currently selected
         if (!is_send_press) {
-            await clearChat({ clearData: !loadChat });
+            const isOpenOutdated = startChatOpen();
             setCharacterId(undefined);
             setCharacterName('');
             resetSelectedGroup();
+            await clearChat({ clearData: true });
+            if (isOpenOutdated()) {
+                return;
+            }
             cancelTtsPlay();
             this_edit_mes_id = undefined;
             selected_button = 'character_edit';
             setCharacterId(id);
             chat_metadata = {};
             if (loadChat) {
-                const loaded = await getChat();
-                if (!loaded) {
-                    await restoreChatState(previousChatState);
-                }
+                await getChat();
             }
         }
     } else {
@@ -1271,6 +1290,11 @@ export async function getOneCharacter(avatarUrl) {
         const indexOf = characters.findIndex(x => x.avatar === avatarUrl);
 
         if (indexOf !== -1) {
+            // The open chat is the client's to change. A refresh asked for before another chat was opened
+            // would bring back the chat that was open before, and the next save would write into it.
+            if (!selected_group && String(this_chid) === String(indexOf) && characters[indexOf].chat) {
+                getData.chat = characters[indexOf].chat;
+            }
             characters[indexOf] = getData;
         } else {
             toastr.error(t`Character ${avatarUrl} not found in the list`, t`Error`, { timeOut: 5000, preventDuplicates: true });
@@ -1406,6 +1430,7 @@ export async function getCharacters() {
     const response = await fetchCharacterList();
     if (response.ok) {
         const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;
+        const previousChat = this_chid !== undefined ? characters[this_chid]?.chat : null;
         const getData = await response.json();
         characterCatalogRefresh++;
         characters.length = 0;
@@ -1414,6 +1439,10 @@ export async function getCharacters() {
         if (previousAvatar) {
             const newCharacterId = characters.findIndex(x => x.avatar === previousAvatar);
             if (newCharacterId >= 0) {
+                // The open chat is the client's to change, as in getOneCharacter.
+                if (previousChat) {
+                    characters[newCharacterId].chat = previousChat;
+                }
                 setCharacterId(newCharacterId);
                 await selectCharacterById(newCharacterId, { switchMenu: false });
             } else {
@@ -1500,23 +1529,26 @@ export async function deleteCharacterChatByName(characterId, fileName) {
 }
 
 export async function replaceCurrentChat() {
-    const previousChatState = captureChatState();
-    const previousChatName = characters[this_chid]?.chat;
+    const isOpenOutdated = startChatOpen();
+    const characterId = this_chid;
+    const isOutdated = () => isOpenOutdated() || selected_group || this_chid !== characterId;
+    await clearChat({ clearData: true });
+    if (isOutdated()) {
+        return;
+    }
 
-    await clearChat({ clearData: false });
+    const chatsResponse = await fetch('/api/characters/chats', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ avatar_url: characters[this_chid].avatar }),
+    }).catch(() => null);
+    const chatsData = chatsResponse?.ok ? await chatsResponse.json().catch(() => null) : null;
 
-    try {
-        const chatsResponse = await fetch('/api/characters/chats', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({ avatar_url: characters[this_chid].avatar }),
-        });
-
-        if (!chatsResponse.ok) {
-            throw new Error('Could not find another chat');
+    if (chatsData) {
+        const chats = Object.values(chatsData);
+        if (isOutdated()) {
+            return;
         }
-
-        const chats = Object.values(await chatsResponse.json());
         chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
 
         let nextChatName;
@@ -1527,23 +1559,15 @@ export async function replaceCurrentChat() {
             // start new chat
             nextChatName = `${name2} - ${humanizedDateTime()}`;
         }
-
-        characters[this_chid].chat = nextChatName;
+        characters[characterId].chat = nextChatName;
         $('#selected_chat_pole').val(nextChatName);
         chat_metadata = {};
-
-        const loaded = await getChat();
-        if (!loaded) {
-            characters[this_chid].chat = previousChatName;
-            await restoreChatState(previousChatState, { render: false });
-            return;
+        if (await getChat() && !isOutdated()) {
+            saveCharacterDebounced();
         }
-
-        saveCharacterDebounced();
-    } catch (error) {
-        characters[this_chid].chat = previousChatName;
-        await restoreChatState(previousChatState);
-        console.error('Failed to replace the current chat', error);
+    } else if (!isOutdated()) {
+        // Without the list of chats there is no chat to open, and a save would recreate the deleted one.
+        await reloadAfterChatLoadError(new Error('The chat list could not be loaded'));
     }
 }
 
@@ -1816,6 +1840,13 @@ export function cancelDebouncedChatSave() {
  */
 export async function clearChat({ clearData = false } = {}) {
     chatRenderId++;
+    // Before any wait, so that a clear that finishes late can't empty a chat that was opened in the meantime.
+    // A load of the chat before that is still running is out of date from here on, and must not fill the chat.
+    if (clearData) {
+        chat.length = 0;
+        isChatLoading = true;
+        chatLoadCount++;
+    }
     cancelDebouncedChatSave();
     cancelDebouncedMetadataSave();
     closeMessageEditor();
@@ -1832,41 +1863,6 @@ export async function clearChat({ clearData = false } = {}) {
 
     await saveItemizedPrompts(getCurrentChatId());
     itemizedPrompts.length = 0;
-
-    if (clearData) chat.length = 0;
-}
-
-function captureChatState() {
-    return {
-        chat: chat.slice(),
-        chatMetadata: chat_metadata,
-        name2,
-        itemizedPrompts: itemizedPrompts.slice(),
-        characterId: this_chid,
-        characterChatName: this_chid !== undefined ? characters[this_chid]?.chat : undefined,
-        selectedChat: $('#selected_chat_pole').val(),
-    };
-}
-
-async function restoreChatState(state, { render = true } = {}) {
-    if (state.characterId !== undefined && characters[state.characterId]) {
-        setCharacterId(state.characterId);
-        if (state.characterChatName !== undefined) {
-            characters[state.characterId].chat = state.characterChatName;
-        }
-        select_selected_character(state.characterId, { switchMenu: false });
-    } else {
-        setCharacterId(state.characterId);
-    }
-
-    setCharacterName(state.name2);
-    chat_metadata = state.chatMetadata;
-    chat.splice(0, chat.length, ...state.chat);
-    itemizedPrompts.splice(0, itemizedPrompts.length, ...state.itemizedPrompts);
-    $('#selected_chat_pole').val(state.selectedChat ?? '');
-    if (render) {
-        await printMessages();
-    }
 }
 
 export async function deleteLastMessage() {
@@ -1979,12 +1975,10 @@ export async function reloadCurrentChatUnsafe() {
         await clearChat({ clearData: true });
         await getGroupChat(selected_group, true);
     } else if (this_chid !== undefined) {
-        const previousChatState = captureChatState();
-        await clearChat({ clearData: false });
-        const loaded = await getChat();
-        if (!loaded) {
-            await restoreChatState(previousChatState, { render: false });
-        }
+        const isOpenOutdated = startChatOpen();
+        await clearChat({ clearData: true });
+        if (isOpenOutdated()) return;
+        await getChat();
     } else {
         await clearChat({ clearData: true });
         resetChatState();
@@ -2035,6 +2029,23 @@ export async function sendTextareaMessage() {
     let generation = await Generate(generateType);
     showSwipeButtons();
     return generation;
+}
+
+const userInputGenerateMutex = new SimpleMutex(sendTextareaMessage);
+
+/**
+ * Sends from the chat box exactly like the send button: slash commands run, attachments go along,
+ * and a generation starts. A send that is already running wins, so concurrent calls are ignored.
+ * @param {string} [text] Text to put into the chat box first. Leave it out to send what is already typed.
+ * @returns {Promise<void>}
+ */
+export async function sendChatInput(text) {
+    if (typeof text === 'string') {
+        const textarea = /** @type {HTMLTextAreaElement} */ (document.getElementById('send_textarea'));
+        textarea.value = text;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await userInputGenerateMutex.update();
 }
 
 /**
@@ -2336,7 +2347,10 @@ function refreshDepthDependentRegex() {
 export function createModelIcon(apiName, modelName = '') {
     const image = new Image();
     image.classList.add('icon-svg');
-    image.src = `/img/${apiName}.svg`;
+    // Icons are files in /img/, named after the API. Other names have no icon.
+    if (/^[\w-]+$/.test(apiName)) {
+        image.src = `/img/${apiName}.svg`;
+    }
     image.title = modelName ? `${apiName} - ${modelName}` : apiName;
     return image;
 }
@@ -3746,11 +3760,15 @@ export async function getExtensionPrompt(position = extension_prompt_types.IN_PR
  * @param {string} value Input string
  * @param {string?} name1Override Override for name1
  * @param {string?} name2Override Override for name2
+ * @param {Object} [options] Macro substitution options
+ * @param {boolean} [options.deferOriginal=false] Preserve {{original}} for the prompt override pass
  * @returns {string} Processed string
  */
-export function baseChatReplace(value, name1Override = null, name2Override = null) {
+export function baseChatReplace(value, name1Override = null, name2Override = null, { deferOriginal = false } = {}) {
     if (typeof value === 'string' && value.length > 0) {
-        value = substituteParams(value, { name1Override, name2Override, replaceCharacterCard: false });
+        // The experimental engine needs an explicit placeholder until the base prompt is available.
+        const dynamicMacros = deferOriginal && power_user.experimental_macro_engine ? { original: '{{original}}' } : undefined;
+        value = substituteParams(value, { name1Override, name2Override, replaceCharacterCard: false, dynamicMacros });
 
         if (power_user.collapse_newlines) {
             value = collapseNewlines(value);
@@ -3823,11 +3841,11 @@ export function getCharacterCardFieldsLazy({ chid = undefined } = {}) {
         system: () => {
             if (!character) return '';
             const systemPrompt = chat_metadata.system_prompt || character.data?.system_prompt || '';
-            return power_user.prefer_character_prompt ? baseChatReplace(systemPrompt.trim()) : '';
+            return power_user.prefer_character_prompt ? baseChatReplace(systemPrompt.trim(), null, null, { deferOriginal: true }) : '';
         },
         jailbreak: () => {
             if (!character) return '';
-            return power_user.prefer_character_jailbreak ? baseChatReplace(character.data?.post_history_instructions?.trim()) : '';
+            return power_user.prefer_character_jailbreak ? baseChatReplace(character.data?.post_history_instructions?.trim(), null, null, { deferOriginal: true }) : '';
         },
         version: () => character?.data?.character_version ?? '',
         charDepthPrompt: () => {
@@ -4512,16 +4530,31 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
 
         switch (api) {
             case 'kobold':
-            case 'koboldhorde':
+            case 'koboldhorde': {
+                const isHorde = api === 'koboldhorde';
+                let maxLength = Number(amount_gen);
+                let maxContext = max_context;
+
+                if (isHorde && (horde_settings.auto_adjust_context_length || horde_settings.auto_adjust_response_length)) {
+                    const adjustedParams = await adjustHordeGenerationParams(max_context, amount_gen);
+                    if (horde_settings.auto_adjust_response_length) {
+                        maxLength = Math.min(maxLength, adjustedParams.maxLength);
+                        maxLength = Math.max(maxLength, MIN_LENGTH); // prevent validation errors
+                    }
+                    if (horde_settings.auto_adjust_context_length) {
+                        maxContext = adjustedParams.maxContextLength;
+                    }
+                }
+
                 if (kai_settings.preset_settings === 'gui') {
-                    generateData = { prompt: prompt, gui_settings: true, max_length: amount_gen, max_context_length: max_context, api_server: kai_settings.api_server };
+                    generateData = { prompt: prompt, gui_settings: true, max_length: maxLength, max_context_length: maxContext, api_server: kai_settings.api_server };
                 } else {
-                    const isHorde = api === 'koboldhorde';
                     const koboldSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]];
-                    generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, amount_gen, max_context, isHorde, 'quiet');
+                    generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, maxLength, maxContext, isHorde, 'quiet');
                 }
                 TempResponseLength.restore(api);
                 break;
+            }
             case 'novel': {
                 const novelSettings = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
                 generateData = getNovelGenerationData(prompt, novelSettings, amount_gen, false, false, null, 'quiet');
@@ -4927,18 +4960,6 @@ async function generateInternal(type, { automatic_trigger, force_name2, quiet_pr
 
     const isContinue = type == 'continue';
 
-    // Rewrite the generation timer to account for the time passed for all the continuations.
-    if (isContinue && chat.length) {
-        const prevFinished = lastMessage.gen_finished;
-        const prevStarted = lastMessage.gen_started;
-
-        if (prevFinished && prevStarted) {
-            const timePassed = Number(prevFinished) - Number(prevStarted);
-            generation_started = new Date(Date.now() - timePassed);
-            lastMessage.gen_started = generation_started;
-        }
-    }
-
     if (!dryRun) {
         deactivateSendButtons();
     }
@@ -5005,15 +5026,35 @@ async function generateInternal(type, { automatic_trigger, force_name2, quiet_pr
         setExtensionPrompt(inject_ids.DEPTH_PROMPT, depthPromptText, extension_prompt_types.IN_CHAT, depthPromptDepth, extension_settings.note.allowWIScan, depthPromptRole);
     }
 
+    // Collect messages with usable content
+    const canUseTools = ToolManager.isToolCallingSupported();
+    const canPerformToolCalls = !dryRun && ToolManager.canPerformToolCalls(type) && depth < ToolManager.RECURSE_LIMIT;
+    let coreChat = chat.filter(x => !x.is_system || (canUseTools && Array.isArray(x.extra?.tool_invocations)));
+
+    // Continue writes to the last chat message, so it must also be the last message in the prompt.
+    if (isContinue && !dryRun && coreChat.at(-1) !== chat.at(-1)) {
+        toastr.warning(t`Cannot continue a hidden message. Unhide it first.`, undefined, { preventDuplicates: true });
+        unblockGeneration(type);
+        return Promise.resolve();
+    }
+
+    // Rewrite the generation timer to account for the time passed for all the continuations.
+    if (isContinue && lastMessage) {
+        const prevFinished = lastMessage.gen_finished;
+        const prevStarted = lastMessage.gen_started;
+
+        if (prevFinished && prevStarted) {
+            const timePassed = Number(prevFinished) - Number(prevStarted);
+            generation_started = new Date(Date.now() - timePassed);
+            lastMessage.gen_started = generation_started;
+        }
+    }
+
     // First message in fresh 1-on-1 chat reacts to user/character settings changes
     if (chat.length) {
         chat[0].mes = substituteParams(chat[0].mes);
     }
 
-    // Collect messages with usable content
-    const canUseTools = ToolManager.isToolCallingSupported();
-    const canPerformToolCalls = !dryRun && ToolManager.canPerformToolCalls(type) && depth < ToolManager.RECURSE_LIMIT;
-    let coreChat = chat.filter(x => !x.is_system || (canUseTools && Array.isArray(x.extra?.tool_invocations)));
     if (type === 'swipe') {
         coreChat.pop();
     }
@@ -6803,6 +6844,7 @@ function parseAndSaveLogprobs(data, continueFrom) {
                 case textgen_types.INFERMATICAI:
                 case textgen_types.APHRODITE:
                 case textgen_types.MANCER:
+                case textgen_types.GENERIC:
                 case textgen_types.TABBY: {
                     logprobs = parseTabbyLogprobs(data) || null;
                 } break;
@@ -7937,10 +7979,20 @@ export function saveChatDebounced() {
  * @param {number} [options.mesId] The message ID to save the chat up to
  * @param {boolean} [options.force] Force the saving despite the integrity check result
  * @param {ChatMessage[]} [options.chatData] Chat snapshot to save instead of the current in-memory chat
+ * @param {boolean} [options.newChat] The chat was just started, so it must not replace a chat file that has messages
  *
  * @returns {Promise<void>}
  */
-export async function saveChat({ chatName, withMetadata, mesId, force = false, chatData = undefined } = {}) {
+export async function saveChat({ chatName, withMetadata, mesId, force = false, chatData = undefined, newChat = false } = {}) {
+    if (chatLoadFailed) {
+        return;
+    }
+
+    if (areChatSavesPaused) {
+        console.warn('saveChat skipped: another character is selected for a moment');
+        return;
+    }
+
     if (selected_group) {
         toastr.error(t`Operation was aborted to prevent data corruption.`, t`saveChat called for a group chat`);
         throw new Error('saveChat called for a group chat');
@@ -7953,6 +8005,9 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
 
     const metadata = { ...chat_metadata, ...(withMetadata || {}) };
     const fileName = chatName ?? characters[this_chid]?.chat;
+    const characterId = this_chid;
+    const chatId = getCurrentChatId();
+    const isLoadStarted = watchChatLoads();
 
     if (!fileName && name2 === neutralCharacterName) {
         // TODO: Do something for a temporary chat with no character.
@@ -7961,6 +8016,12 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
 
     if (!fileName) {
         console.warn('saveChat called without chat_name and no chat file found');
+        return;
+    }
+
+    // A chat snapshot passed in is saved as given. The chat in memory is incomplete while a chat loads.
+    if (isChatLoading && !Array.isArray(chatData)) {
+        console.warn('saveChat skipped: the chat is still loading');
         return;
     }
 
@@ -7990,6 +8051,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
                 chat: [chatHeader, ...trimmedChat],
                 avatar_url: characters[this_chid].avatar,
                 force: force,
+                new_chat: newChat,
             }),
         });
         const result = await fetch('/api/chats/save', saveChatRequest);
@@ -8002,6 +8064,11 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
         const isIntegrityError = errorData?.error === 'integrity' && !force;
         if (!isIntegrityError) {
             throw new Error(result.statusText);
+        }
+
+        // A new chat is refused when the chat file has messages that were not loaded.
+        if (newChat) {
+            return await reloadAfterChatLoadError(new Error('A new chat would replace an existing chat file'));
         }
 
         const popupResult = await Popup.show.input(
@@ -8020,7 +8087,14 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, c
             return;
         }
 
-        await saveChat({ chatName, withMetadata, mesId, force: true });
+        // Another chat may have been opened, or this one reloaded, while the popup was up. The retry must not save over it.
+        if (this_chid !== characterId || getCurrentChatId() !== chatId || isLoadStarted()) {
+            console.warn('The chat changed before the overwrite was confirmed. Reloading the page.');
+            window.location.reload();
+            return;
+        }
+
+        await saveChat({ chatName: fileName, withMetadata: metadata, mesId, force: true, chatData: trimmedChat });
     } catch (error) {
         console.error(error);
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Chat could not be saved`);
@@ -8180,22 +8254,29 @@ export async function unshallowCharacter(characterId) {
 }
 
 export async function getChat() {
-    const previousChat = chat.slice();
-    const previousChatMetadata = chat_metadata;
-    const previousName2 = name2;
-    const previousItemizedPrompts = itemizedPrompts.slice();
+    // An open that was overtaken before its load started must not make the newer load look out of date.
+    if (selected_group || this_chid === undefined) {
+        return;
+    }
+    const isOutdated = startChatLoad();
+    const characterId = this_chid;
+    // A load that is answered after the user opened another chat must not fill that chat.
+    const isStale = () => isOutdated() || selected_group || this_chid !== characterId;
 
+    isChatLoading = true;
     try {
-        await unshallowCharacter(this_chid);
+        await unshallowCharacter(characterId);
+        if (isStale()) return false;
+        const chatName = characters[characterId].chat;
 
         const response = await fetch('/api/chats/get', {
             method: 'POST',
             headers: getRequestHeaders(),
             cache: 'no-cache',
             body: JSON.stringify({
-                ch_name: characters[this_chid].name,
-                file_name: characters[this_chid].chat,
-                avatar_url: characters[this_chid].avatar,
+                ch_name: characters[characterId].name,
+                file_name: chatName,
+                avatar_url: characters[characterId].avatar,
             }),
         });
 
@@ -8204,21 +8285,15 @@ export async function getChat() {
         }
 
         const data = await response.json();
+        if (isStale()) return false;
         if (!Array.isArray(data)) {
             throw new Error('Chat response has an invalid format');
         }
-
         if (data.length > 0) {
-            const chatFileExists = response.headers.get('X-Chat-File-Exists') === 'true';
             /** @type {ChatHeader} */
             const chatHeader = data.shift();
             if (!chatHeader || typeof chatHeader !== 'object' || Array.isArray(chatHeader)) {
                 throw new Error('Chat response has an invalid header');
-            }
-            if (data.length === 0) {
-                throw new Error(chatFileExists
-                    ? 'Chat file exists but contains no messages'
-                    : 'Chat response contains no messages');
             }
             chat_metadata = chatHeader?.chat_metadata ?? {};
             chat.splice(0, chat.length, ...data);
@@ -8235,10 +8310,9 @@ export async function getChat() {
             chat_metadata.integrity = uuidv4();
         }
         await preloadCurrentChatWorldInfo();
-        const ready = await getChatResult();
-        if (ready === false) {
-            throw new Error('Chat rendering was cancelled');
-        }
+        if (isStale()) return false;
+        const ready = await getChatResult(isStale);
+        if (!ready || isStale()) return false;
         eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
 
         // Focus on the textarea if not already focused on a visible text input
@@ -8250,25 +8324,88 @@ export async function getChat() {
         });
         return true;
     } catch (error) {
-        chat.splice(0, chat.length, ...previousChat);
-        chat_metadata = previousChatMetadata;
-        name2 = previousName2;
-        itemizedPrompts.splice(0, itemizedPrompts.length, ...previousItemizedPrompts);
-        try {
-            await printMessages();
-        } catch (restoreError) {
-            console.error('Failed to restore the previous chat after load failure', restoreError);
+        if (isStale()) {
+            console.warn('Ignored an error from a chat load that is out of date:', error);
+            return false;
         }
-        console.error(error);
-        toastr.error(t`The chat could not be loaded. The current chat was not changed.`, t`Chat could not be loaded`);
-        return false;
+        return await reloadAfterChatLoadError(error);
     }
 }
 
-async function getChatResult() {
+/**
+ * Starts a character or group chat load.
+ * @returns {() => boolean} Tells whether another chat load has started, or the chat has been cleared, since.
+ */
+export function startChatLoad() {
+    chatLoadCount++;
+    return watchChatLoads();
+}
+
+/**
+ * @returns {() => boolean} Tells whether a character or group chat load has started, or the chat has been cleared, since.
+ */
+export function watchChatLoads() {
+    const loadNumber = chatLoadCount;
+    return () => loadNumber !== chatLoadCount;
+}
+
+/**
+ * Starts opening a chat. Code that opens a chat calls this first, and after each wait it stops if another chat has been opened since.
+ * @returns {() => boolean} Tells whether another chat has been opened since.
+ */
+export function startChatOpen() {
+    const openNumber = ++chatOpenCount;
+    return () => openNumber !== chatOpenCount;
+}
+
+/**
+ * Pauses or resumes chat saves while another character is selected for a moment. See {@link areChatSavesPaused}.
+ * @param {boolean} value
+ */
+export function setChatSavesPaused(value) {
+    areChatSavesPaused = value;
+}
+
+/**
+ * Sets whether a chat load is in progress. See {@link isChatLoading}.
+ * @param {boolean} value
+ */
+export function setChatLoading(value) {
+    isChatLoading = value;
+}
+
+/**
+ * Tells the user that a chat could not be loaded, then reloads the page.
+ * Showing a fresh chat instead would save it over the real chat file.
+ * @param {Error} error The load error
+ * @returns {Promise<never>} Never settles, so that the caller doesn't go on with the chat that was not loaded.
+ */
+export async function reloadAfterChatLoadError(error) {
+    console.error('Chat could not be loaded:', error);
+    // The popup for an earlier load error is already open.
+    if (chatLoadFailed) {
+        return new Promise(() => { });
+    }
+    chatLoadFailed = true;
+    try {
+        await Popup.show.text(t`ERROR: Chat could not be loaded.`, t`<p>After you click OK, the page will be reloaded to prevent data corruption.</p>`);
+        // Block input until the reload. Don't auto-load the same chat after it, or a chat that can't be read would show this on every page load.
+        document.body.inert = true;
+        setActiveCharacter(null);
+        setActiveGroup(null);
+        await Promise.race([saveSettings(), delay(debounce_timeout.relaxed)]);
+    } catch (reloadError) {
+        console.error('Error before reloading the page:', reloadError);
+    }
+    window.location.reload();
+    return new Promise(() => { });
+}
+
+async function getChatResult(isStale) {
     name2 = characters[this_chid].name;
+    const newChat = chat.length === 0;
     let freshChat = false;
-    if (chat.length === 0) {
+    if (newChat) {
         const message = getFirstMessage();
         if (message.mes) {
             chat.push(message);
@@ -8276,21 +8413,26 @@ async function getChatResult() {
         }
     }
     await loadItemizedPrompts(getCurrentChatId());
+    if (isStale()) return false;
     const rendered = await printMessages();
-    if (!rendered) {
-        return false;
-    }
+    if (isStale()) return false;
+    isChatLoading = false;
+    if (!rendered) return false;
     select_selected_character(this_chid);
 
     // Do not create or overwrite a chat until its data has rendered successfully.
-    if (freshChat) await saveChatConditional();
+    if (newChat) await saveChatConditional({ newChat: true });
+    if (isStale()) return false;
 
     await eventSource.emit(event_types.CHAT_CHANGED, (getCurrentChatId()));
+    if (isStale()) return false;
     if (freshChat) await eventSource.emit(event_types.CHAT_CREATED);
+    if (isStale()) return false;
 
     if (chat.length === 1) {
         const chat_id = (chat.length - 1);
         await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message');
+        if (isStale()) return false;
         await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, 'first_message');
     }
 
@@ -8332,22 +8474,28 @@ function getFirstMessage() {
 }
 
 export async function openCharacterChat(file_name) {
-    await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
-
-    // Keep the current chat available until the replacement has loaded and rendered.
-    // A failed request must not leave the UI pointing at an empty chat.
-    const previousChatState = captureChatState();
-
-    await clearChat({ clearData: false });
-    characters[this_chid].chat = file_name;
-    chat_metadata = {};
-
-    const loaded = await getChat();
-    if (!loaded) {
-        await restoreChatState(previousChatState, { render: false });
-        return false;
+    if (selected_group || this_chid === undefined) {
+        return;
     }
+    const isOpenOutdated = startChatOpen();
+    const characterId = this_chid;
+    // Once another chat or character is opened, this open stops, so that it doesn't clear that chat or make its own chat the character's chat again.
+    const isOutdated = () => isOpenOutdated() || selected_group || this_chid !== characterId;
 
+    await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
+    if (isOutdated()) {
+        return;
+    }
+    await clearChat({ clearData: true });
+    if (isOutdated()) {
+        return;
+    }
+    characters[characterId].chat = file_name;
+    chat_metadata = {};
+    const loaded = await getChat();
+    if (!loaded || isOutdated() || characters[characterId].chat !== file_name) {
+        return;
+    }
     $('#selected_chat_pole').val(file_name);
     await createOrEditCharacter(new CustomEvent('newChat'));
     return true;
@@ -10093,11 +10241,33 @@ export async function saveMetadata() {
  */
 const SAVE_CHAT_HARD_TIMEOUT = 60000;
 
-export async function saveChatConditional() {
+/**
+ * Saves the current chat after any save in progress has finished.
+ * After a chat failed to load, it saves nothing and never settles, so that the caller doesn't go on with that chat.
+ * @param {object} [options] Additional options
+ * @param {boolean} [options.newChat] The chat was just started, so it must not replace a chat file that has messages
+ */
+export async function saveChatConditional({ newChat = false } = {}) {
+    const chatId = getCurrentChatId();
+    const characterId = this_chid;
+    const groupId = selected_group;
+    const isSameChat = () => getCurrentChatId() === chatId && this_chid === characterId && selected_group === groupId;
     try {
-        await waitUntilCondition(() => !isChatSaving, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
+        // A chat that fails to load ends the wait, since nothing is saved after that.
+        await waitUntilCondition(() => !isChatSaving || chatLoadFailed, DEFAULT_SAVE_EDIT_TIMEOUT, 100);
     } catch {
-        console.warn('Timeout waiting for chat to save');
+        if (!chatLoadFailed) {
+            console.warn('Timeout waiting for chat to save');
+            return;
+        }
+    }
+
+    if (chatLoadFailed) {
+        return new Promise(() => { });
+    }
+
+    // A save is only for the chat it was asked for. Another chat may have been opened while it waited.
+    if (!isSameChat()) {
         return;
     }
 
@@ -10112,7 +10282,7 @@ export async function saveChatConditional() {
         // stays true for the life of the page, and every subsequent call bails out
         // at the guard above and silently returns without saving. Race it so the
         // lock is always released.
-        const savePromise = selected_group ? saveGroupChat(selected_group, true) : saveChat();
+        const savePromise = selected_group ? saveGroupChat(selected_group, true, false, newChat) : saveChat({ newChat });
         let saveTimer;
         const saveTimeout = new Promise((_, reject) => {
             saveTimer = setTimeout(() => reject(new Error('saveChat did not settle within the timeout; releasing the save lock')), SAVE_CHAT_HARD_TIMEOUT);
@@ -10123,13 +10293,20 @@ export async function saveChatConditional() {
             clearTimeout(saveTimer);
         }
 
-        // Save token and prompts cache to IndexedDB storage
-        saveTokenCache();
-        saveItemizedPrompts(getCurrentChatId());
+        // Save token and prompts cache to IndexedDB storage, but not under another chat or while a chat loads
+        if (isSameChat() && !isChatLoading) {
+            saveTokenCache();
+            saveItemizedPrompts(chatId);
+        }
     } catch (error) {
         console.error('Error saving chat', error);
     } finally {
         isChatSaving = false;
+    }
+
+    // The save can end in a load error, whose popup can outlast the timeout above.
+    if (chatLoadFailed) {
+        return new Promise(() => { });
     }
 }
 
@@ -11317,8 +11494,13 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         return;
     }
 
+    const isOpenOutdated = startChatOpen();
+
     //Fix it; New chat doesn't create while open create character menu
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
+    if (isOpenOutdated()) {
+        return;
+    }
     await clearChat({ clearData: true });
 
     chat_file_for_del = getCurrentChatDetails()?.sessionName;
@@ -11326,6 +11508,10 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
     // Make it easier to find in backups
     if (deleteCurrentChat) {
         await saveChatConditional();
+    }
+
+    if (isOpenOutdated()) {
+        return;
     }
 
     if (selected_group) {
@@ -11337,6 +11523,9 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         characters[this_chid].chat = `${name2} - ${humanizedDateTime()}`;
         $('#selected_chat_pole').val(characters[this_chid].chat);
         await getChat();
+        if (isOpenOutdated()) {
+            return;
+        }
         await createOrEditCharacter(new CustomEvent('newChat'));
         if (deleteCurrentChat) await delChat(chat_file_for_del + '.jsonl');
     }
@@ -11795,6 +11984,8 @@ function initCharacterSearch() {
 
 // MARK: DOM Handlers Start
 jQuery(async function () {
+    await waitForPageLoad();
+
     eventSource.on(event_types.MESSAGE_DELETED, refreshDepthDependentRegex);
     setTimeout(function () {
         $('#groupControlsToggle').trigger('click');
@@ -11853,9 +12044,8 @@ jQuery(async function () {
         $('#option_continue').trigger('click');
     });
 
-    const userInputGenerateMutex = new SimpleMutex(sendTextareaMessage);
     $('#send_but').on('click', async function () {
-        await userInputGenerateMutex.update();
+        await sendChatInput();
     });
 
     //menu buttons setup
@@ -13066,23 +13256,60 @@ jQuery(async function () {
                 break;
             case 'character_source': {
                 const source = getCharacterSource(this_chid);
-                if (source && isValidUrl(source)) {
-                    const url = new URL(source);
-                    const confirm = await Popup.show.confirm('Open Source', `<span>Do you want to open the link to ${url.hostname} in a new tab?</span><var>${url}</var>`);
+                const url = source && isValidUrl(source) ? new URL(source) : null;
+                // A source is a web page. Anything else is not offered as a link.
+                if (url && ['http:', 'https:'].includes(url.protocol)) {
+                    const confirm = await Popup.show.confirm('Open Source', `<span>Do you want to open the link to ${escapeHtml(url.hostname)} in a new tab?</span><var>${escapeHtml(url.href)}</var>`);
                     if (confirm) {
-                        window.open(source, '_blank');
+                        window.open(url.href, '_blank');
                     }
                 } else {
                     toastr.info('This character doesn\'t seem to have a source.');
                 }
             } break;
             case 'replace_update': {
+                // The dropdown is reset at the end of this handler, but the file
+                // picker suspends the page on iOS, so reset before the first await.
+                $('#char-management-dropdown').prop('selectedIndex', 0);
+
                 let onlineUrl = getCharacterSource(this_chid);
 
                 const POPUP_RESULT_URL = POPUP_RESULT.CUSTOM1, POPUP_RESULT_FILE = POPUP_RESULT.CUSTOM2;
+
+                // Remember the chat currently selected, so we can reload it after the replacement
+                const currentChatFile = characters[this_chid].chat;
+                async function postReplace() {
+                    await openCharacterChat(currentChatFile);
+                }
+
+                async function uploadReplacementCard(e) {
+                    const file = e.target.files[0];
+                    if (!file) {
+                        return;
+                    }
+
+                    try {
+                        const data = new Map();
+                        data.set(file, characters[this_chid].avatar);
+                        await processDroppedFiles([file], data);
+                        await postReplace();
+                    } catch {
+                        toastr.error('Failed to replace the character card.', 'Something went wrong');
+                    }
+                }
+
+                let pickerOpened = false;
+                function openReplacementPicker() {
+                    pickerOpened = true;
+                    $('#character_replace_file')
+                        .off('change')
+                        .on('change', uploadReplacementCard)
+                        .trigger('click');
+                }
+
                 const result = await Popup.show.confirm(t`Replace Character`,
                     `<p>${t`Choose a new character card to replace this character with.`}</p>` +
-                    `<p>${t`You can also replace this character with the one from the online source.`}${onlineUrl ? `<br />This character was downloaded from: <var>${onlineUrl}</var>` : ''}</p>` +
+                    `<p>${t`You can also replace this character with the one from the online source.`}${onlineUrl ? `<br />This character was downloaded from: <var>${escapeHtml(onlineUrl)}</var>` : ''}</p>` +
                     `<p>${t`All chats, assets and group memberships will be preserved, but local changes to the character data will be lost.`}<br />${t`Proceed?`}</p>`,
                     {
                         okButton: false,
@@ -13094,40 +13321,28 @@ jQuery(async function () {
                             text: t`Replace with File`,
                             result: POPUP_RESULT_FILE,
                             classes: ['popup-button-ok'],
+                            // Open the picker from the button's own click. Once
+                            // the popup promise resolves the browser no longer
+                            // treats it as a user gesture, and iOS silently
+                            // ignores a file input click without one.
+                            action: openReplacementPicker,
                         }],
                         defaultResult: onlineUrl ? POPUP_RESULT_URL : POPUP_RESULT_FILE,
                     });
 
-                // Remember the chat currently selected, so we can reload it after the replacement
-                const currentChatFile = characters[this_chid].chat;
-                async function postReplace() {
-                    await openCharacterChat(currentChatFile);
-                }
-
                 switch (result) {
                     case POPUP_RESULT_FILE: {
-                        async function uploadReplacementCard(e) {
-                            const file = e.target.files[0];
-                            if (!file) {
-                                return;
-                            }
-
-                            try {
-                                const data = new Map();
-                                data.set(file, characters[this_chid].avatar);
-                                await processDroppedFiles([file], data);
-                                await postReplace();
-                            } catch {
-                                toastr.error('Failed to replace the character card.', 'Something went wrong');
-                            }
+                        // A click on the button has opened the picker already.
+                        // Confirming with the keyboard does not click it.
+                        if (!pickerOpened) {
+                            openReplacementPicker();
                         }
-                        $('#character_replace_file').off('change').on('change', uploadReplacementCard).trigger('click');
                         break;
                     }
                     case POPUP_RESULT_URL: {
                         const inputUrl = await Popup.show.input(t`Replace Character from URL`,
                             `<p>${t`Enter the URL of the character card to replace this character with.`}</p>` +
-                            (onlineUrl ? `<p>${t`This character was downloaded from: <var>${onlineUrl}</var>`}</p>` : ''),
+                            (onlineUrl ? `<p>${t`This character was downloaded from: <var>${escapeHtml(onlineUrl)}</var>`}</p>` : ''),
                             onlineUrl);
                         if (!inputUrl) {
                             break;

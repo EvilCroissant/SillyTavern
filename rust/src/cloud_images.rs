@@ -19,7 +19,6 @@ use crate::{
 };
 
 const AIML: &str = "https://api.aimlapi.com/v1";
-const NANO_IMAGE: &str = "https://nano-gpt.com/api/generate-image";
 const BFL: &str = "https://api.bfl.ai/v1";
 const HUGGING_FACE: &str = "https://api-inference.huggingface.co/models";
 const STABILITY: &str = "https://api.stability.ai/v2beta/stable-image/generate";
@@ -31,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sd/bfl/generate", post(bfl_generate))
         .route("/api/sd/huggingface/generate", post(hugging_face_generate))
         .route("/api/sd/nanogpt/generate", post(nano_generate))
+        .route("/api/sd/minimax/generate", post(minimax_generate))
         .route("/api/sd/stability/generate", post(stability_generate))
 }
 
@@ -233,6 +233,70 @@ async fn aiml_generate(Profile(app): Profile, body: Option<Json<Value>>) -> Resp
     )
 }
 
+async fn minimax_generate(Profile(app): Profile, Json(body): Json<Value>) -> Response {
+    let result = async {
+        let key = credentials(&app, "api_key_minimax").await?;
+        let headers = authenticated(
+            headers("application/json"),
+            header::AUTHORIZATION,
+            &format!("Bearer {key}"),
+        )?;
+        let mut payload = Value::Object(select_fields(&body, &["model", "prompt", "aspect_ratio"]));
+        payload["response_format"] = json!("base64");
+        payload["n"] = json!(1);
+        payload["prompt_optimizer"] = json!(storage::truthy(&body["prompt_optimizer"]));
+        if body["seed"]
+            .as_f64()
+            .is_some_and(|n| n >= 0. && n.fract() == 0.)
+        {
+            payload["seed"] = body["seed"].clone();
+        }
+        if body["model"] == "image-01-live" && storage::truthy(&body["style_type"]) {
+            payload["style"] = json!({"style_type":body["style_type"], "style_weight":0.8});
+        }
+        let host = if body["minimax_endpoint"] == "cn" {
+            "api.minimaxi.com"
+        } else {
+            "api.minimax.io"
+        };
+        let reply = request(
+            &app,
+            Method::POST,
+            &format!("https://{host}/v1/image_generation"),
+            headers,
+            Some(json_bytes(&payload)),
+        )
+        .await?;
+        let code = reply.status();
+        let value = reply.json::<Value>().await.unwrap_or_default();
+        if !code.is_success()
+            || (storage::truthy(&value["base_resp"]) && value["base_resp"]["status_code"] != 0)
+        {
+            let message = [&value["base_resp"]["status_msg"], &value["message"]]
+                .into_iter()
+                .find(|v| storage::truthy(v))
+                .cloned()
+                .unwrap_or_else(|| json!(format!("HTTP {}", code.as_u16())));
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": message})),
+            )
+                .into_response());
+        }
+        let image = &value["data"]["image_base64"][0];
+        if !storage::truthy(image) {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "MiniMax did not return image data."})),
+            )
+                .into_response());
+        }
+        Ok(Json(json!({"image":image, "format":"jpeg"})).into_response())
+    }
+    .await;
+    result.unwrap_or_else(|error: ImageError| error.response(None))
+}
+
 async fn nano_generate(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
     let result: ImageResult<Value> = async {
         let key = credentials(&app, "api_key_nanogpt").await?;
@@ -245,7 +309,7 @@ async fn nano_generate(Profile(app): Profile, body: Option<Json<Value>>) -> Resp
         let response = request(
             &app,
             Method::POST,
-            NANO_IMAGE,
+            &format!("{}/generate-image", crate::model_compat::nanogpt_api(&app)),
             headers,
             Some(json_bytes(&body)),
         )

@@ -300,7 +300,11 @@ pub fn basic_user(data_root: &Path, username: &str, password: &str) -> io::Resul
 }
 
 fn account_version(user: &Value) -> io::Result<String> {
-    let input = json!([user["handle"], user["password"], user["salt"]]).to_string();
+    let mut parts = vec![&user["handle"], &user["password"], &user["salt"]];
+    if storage::truthy(&user["sessionEpoch"]) {
+        parts.push(&user["sessionEpoch"]);
+    }
+    let input = serde_json::to_string(&parts)?;
     let mut hash = [0; 8];
     hash::hash_xof(
         hash::MessageDigest::shake_256(),
@@ -309,6 +313,11 @@ fn account_version(user: &Value) -> io::Result<String> {
     )
     .map_err(io::Error::other)?;
     Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn end_sessions(user: &mut Value) {
+    let epoch = user["sessionEpoch"].as_u64().unwrap_or_default();
+    user["sessionEpoch"] = json!(epoch.saturating_add(1));
 }
 
 #[derive(Clone)]
@@ -324,6 +333,7 @@ impl Session {
         let mut session = self.read();
         session["handle"] = user["handle"].clone();
         session["version"] = json!(version);
+        session["touch"] = json!(now());
         Ok(())
     }
 }
@@ -378,15 +388,16 @@ pub async fn identity(State(app): State<AppState>, mut request: Request, next: N
         .await;
         match result {
             Ok(Some((user, version, user_data))) => {
-                if let Some(stored) = original.get("version") {
-                    if stored != &version {
-                        *session.read() = Value::Null;
-                        invalidate = true;
-                    }
+                let timeout = catalog::config_number(&app.config, "sessionTimeout", -1.0);
+                let touched = original["touch"].as_u64().unwrap_or_default();
+                if original["version"] != version {
+                    *session.read() = Value::Null;
+                    invalidate = true;
+                } else if timeout > 0.0
+                    && (touched == 0 || now().saturating_sub(touched) as f64 > timeout * 1000.0)
+                {
+                    *session.read() = json!({});
                 } else {
-                    session.read()["version"] = json!(version);
-                }
-                if !invalidate {
                     if request.method() == Method::GET && request.uri().path() == "/" {
                         session.read()["touch"] = json!(now());
                     }
@@ -712,9 +723,20 @@ fn incorrect_credentials() -> Response {
     error(StatusCode::FORBIDDEN, "Incorrect credentials")
 }
 
-async fn logout(Extension(session): Extension<Session>) -> StatusCode {
-    *session.read() = Value::Null;
-    StatusCode::NO_CONTENT
+async fn logout(
+    Profile(app): Profile,
+    Extension(session): Extension<Session>,
+) -> ApiResult<StatusCode> {
+    storage::blocking(move || {
+        let _lock = app.accounts.writes.lock().unwrap();
+        if let Some(mut user) = get_user(&app.data_root, &app.user_data.handle)? {
+            end_sessions(&mut user);
+            save_user(&app.data_root, &user)?;
+        }
+        *session.read() = Value::Null;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 async fn me(Extension(identity): Extension<Identity>) -> Response {

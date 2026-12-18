@@ -273,6 +273,9 @@ async fn admin_flag(
     }
     edit_user(identity.app, body, move |_, user, _| {
         user[key] = json!(value);
+        if key == "enabled" && !value {
+            super::end_sessions(user);
+        }
         Ok(None)
     })
     .await

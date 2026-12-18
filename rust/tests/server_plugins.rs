@@ -1,7 +1,6 @@
 //! Exercise the installed binary and real plugin processes entirely in a temporary tree.
 use std::{env, fs, net::TcpListener, path::Path, process::Stdio, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, Response, header, redirect};
 use serde_json::{Value, json};
 use tokio::{
@@ -16,7 +15,7 @@ fn revision(source: &Path, version: &str) -> Result<()> {
     fs::write(source.join("revision"), version)?;
     let repo = git2::Repository::open(source)?;
     let mut index = repo.index()?;
-    for file in ["Cargo.toml", "src/main.rs", "revision"] {
+    for file in ["package.json", "plugin.cjs", "revision"] {
         index.add_path(Path::new(file))?;
     }
     let tree = repo.find_tree(index.write_tree()?)?;
@@ -45,11 +44,10 @@ fn server(root: &Path) -> Command {
             cmd.env_remove(key);
         }
     }
-    let toolchain = Path::new(env!("CARGO")).parent().unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../node_modules/deno");
     let path = env::var_os("PATH").unwrap_or_default();
-    let paths = std::iter::once(toolchain.to_path_buf()).chain(env::split_paths(&path));
-    cmd.env("PATH", env::join_paths(paths).unwrap())
-        .env("CARGO_NET_OFFLINE", "true");
+    let paths = std::iter::once(runtime).chain(env::split_paths(&path));
+    cmd.env("PATH", env::join_paths(paths).unwrap());
     cmd
 }
 
@@ -64,8 +62,9 @@ fn cookies(response: &Response) -> String {
 }
 
 #[tokio::test]
-async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+async fn javascript_plugin_install_update_and_lifecycle() -> Result<()> {
+    // Resolve Express from the same dependency tree as the packaged server.
+    let temp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")))?;
     let root = temp.path();
     let binary = env!("CARGO_BIN_EXE_sillytavern-rebuild");
     fs::copy(
@@ -84,16 +83,21 @@ async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
             root.join("default/content/errors").join(entry.file_name()),
         )?;
     }
-    let source = root.join("fixture");
-    git2::Repository::init(&source)?;
-    fs::create_dir(source.join("src"))?;
-    fs::write(
-        source.join("Cargo.toml"),
-        "[package]\nname='plugin'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nserde_json='1'\n",
+    fs::create_dir_all(root.join("src/middleware"))?;
+    fs::copy(
+        "../src/middleware/routeErrors.js",
+        root.join("src/middleware/routeErrors.js"),
     )?;
+    for file in ["plugin-loader.js", "constants.js", "server-events.js"] {
+        fs::copy(Path::new("../src").join(file), root.join("src").join(file))?;
+    }
+    fs::copy("../package.json", root.join("package.json"))?;
+    let source = root.join("Plugin-Example");
+    git2::Repository::init(&source)?;
+    fs::write(source.join("package.json"), r#"{"main":"plugin.cjs"}"#)?;
     fs::write(
-        source.join("src/main.rs"),
-        include_str!("fixtures/plugin.rs"),
+        source.join("plugin.cjs"),
+        include_str!("fixtures/plugin.cjs"),
     )?;
     revision(&source, "first")?;
     let install = || {
@@ -111,14 +115,35 @@ async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
             .await?
             .success()
     );
-    let plugin = root.join("plugins/fixture");
-    let exe = format!("plugin{}", env::consts::EXE_SUFFIX);
-    for name in ["broken", "other"] {
-        let path = root.join("plugins").join(name);
-        fs::create_dir(&path)?;
-        fs::copy(plugin.join("target/release").join(&exe), path.join(&exe))?;
-    }
-
+    let plugin = root.join("plugins/Plugin-Example");
+    fs::write(
+        root.join("plugins/broken.cjs"),
+        "throw new Error('broken plugin')",
+    )?;
+    fs::write(
+        root.join("plugins/other.mjs"),
+        r#"
+        export default {
+            info: {id:'other',name:'other',description:''},
+            init(router) { router.get('/', (_req, res) => res.json({id:'other'})); }
+        };
+    "#,
+    )?;
+    let fallback = root.join("plugins/fallback");
+    fs::create_dir(&fallback)?;
+    fs::write(
+        fallback.join("package.json"),
+        r#"{"main":"missing.js","type":"commonjs"}"#,
+    )?;
+    fs::write(
+        fallback.join("index.js"),
+        r#"
+        module.exports = {
+            info: {id:'fallback',name:'fallback',description:''},
+            init(router) { router.get('/', (_req, res) => res.sendStatus(204)); }
+        };
+    "#,
+    )?;
     revision(&source, "third")?;
     let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
     let mut child = server(root)
@@ -180,7 +205,7 @@ async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
         .header("x-sillytavern-plugin-host-token", "spoofed")
         .header("x-sillytavern-plugin-host-profile", "spoofed")
         .header("x-sillytavern-plugin-host-extra", "spoofed")
-        .body(vec![0, 255, 1])
+        .json(&json!({"text":"测试"}))
         .send()
         .await?;
     assert_eq!(response.status(), 201);
@@ -189,25 +214,34 @@ async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
             .headers()
             .contains_key("x-sillytavern-plugin-host-internal")
     );
+    let updated = cookies(&response);
     let reply: Value = response.json().await?;
-    assert_eq!(
-        reply["request"],
-        "POST /api/plugins/fixture/echo/caf%C3%A9?x=1&x=2 HTTP/1.1"
-    );
-    assert_eq!(reply["body"], json!([0, 255, 1]));
+    assert_eq!(reply["word"], "café");
+    assert_eq!(reply["query"]["x"], json!(["1", "2"]));
+    assert_eq!(reply["body"], json!({"text":"测试"}));
+    assert_eq!(reply["base"], "/api/plugins/fixture");
+    assert_eq!(reply["handle"], "default-user");
+    assert_eq!(reply["chats"], "chats");
     assert_eq!(reply["revision"], "third");
     assert_eq!(reply["url"], format!("{url}/"));
     assert!(reply["extra"].is_null());
-    let profile: Value =
-        serde_json::from_slice(&STANDARD.decode(reply["profile"].as_str().unwrap())?)?;
-    assert_eq!(profile["handle"], "default-user");
-    assert!(profile.get("password").is_none());
+    let session = client
+        .get(format!("{base}/fixture/session"))
+        .header(header::COOKIE, updated)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(session["marker"], "written");
+    assert_eq!(get("fallback").send().await?.status(), 204);
     let other = get("other").send().await?.json::<Value>().await?;
     assert_eq!(other["id"], "other");
-    assert_eq!(other["revision"], "second");
     for path in ["broken", "missing", "fixture-prefix"] {
         assert_eq!(get(path).send().await?.status(), 404);
     }
+    let rejected = get("fixture/rejected").send().await?;
+    assert_eq!(rejected.status(), 500);
+    assert_eq!(rejected.text().await?, "Internal Server Error");
     let redirect = get("fixture/redirect").send().await?;
     assert_eq!(redirect.status(), 307);
     assert_eq!(redirect.headers()[header::LOCATION], "/login");
@@ -221,11 +255,6 @@ async fn native_plugin_install_update_and_lifecycle() -> Result<()> {
             .await??
             .success()
     );
-    for name in ["fixture", "other"] {
-        assert_eq!(
-            fs::read_to_string(root.join("plugins").join(name).join("stopped"))?,
-            name
-        );
-    }
+    assert_eq!(fs::read_to_string(plugin.join("stopped"))?, "fixture");
     Ok(())
 }

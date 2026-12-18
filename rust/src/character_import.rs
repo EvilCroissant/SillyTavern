@@ -66,6 +66,7 @@ fn import_file(app: &App, form: Value, upload: &[u8]) -> ApiResult<Option<String
         .as_str()
         .and_then(|name| Path::new(name).file_stem())
         .and_then(|name| name.to_str())
+        .map(storage::sanitize_filename)
         .filter(|name| !name.is_empty());
     let _lock = app.user_data.writes.blocking_lock();
     let now = SystemTime::now();
@@ -87,15 +88,16 @@ fn import_file(app: &App, form: Value, upload: &[u8]) -> ApiResult<Option<String
         {
             eprintln!("Could not import character sprites: {}", error.1);
         }
+        if storage::truthy(&source["data"]["name"]) {
+            let value = storage::string(&source["data"], "name")?;
+            source["data"]["name"] = json!(storage::sanitize_filename(value));
+        }
         let name = source["data"]["name"]
             .as_str()
             .filter(|name| !name.is_empty())
             .or_else(|| source["name"].as_str())
-            .unwrap_or_default();
+            .ok_or_else(|| ApiError::bad("Missing character name"))?;
         let name = storage::sanitize_filename(name);
-        if storage::truthy(&source["data"]["name"]) {
-            source["data"]["name"] = json!(name);
-        }
         source["name"] = json!(name);
         source["fav"] = json!(false);
         if !source["data"].is_object() {
@@ -123,7 +125,7 @@ fn import_file(app: &App, form: Value, upload: &[u8]) -> ApiResult<Option<String
         return Ok(None);
     };
     let archive_name = byaf.as_ref().map(|archive| archive.filename(&card));
-    let name = match preserved {
+    let name = match preserved.as_deref() {
         Some(name) => name.to_owned(),
         None => characters::unique_character_name(
             &app.user_data.profile,

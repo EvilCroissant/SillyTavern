@@ -1,43 +1,27 @@
-# Native server plugins
+# Server plugins
 
-Set `enableServerPlugins: true` in `config.yaml` and restart the server. Each
-plugin runs as a child process with the server account's permissions and its
-own directory as its working directory.
+Keep the existing `plugins/` directory and `enableServerPlugins` setting when switching images. The Docker mount is `/home/node/app/plugins`. The Rust server starts one Deno process when plugins are enabled and installed. Plugins run with the server account's permissions.
+
+For a source checkout, install the pinned dependencies from the repository root. Docker builds already include these files.
+
+```sh
+npm ci --ignore-scripts
+node node_modules/deno/install.cjs
+```
+
+For a packaged installation include `package.json`, the target platform's production `node_modules/`, `plugins/package.json`, `src/plugin-loader.js`, `src/constants.js`, `src/server-directory.js`, `src/server-events.js` and `src/middleware/routeErrors.js` alongside the regular assets. Node.js is used during dependency installation. The running image uses the bundled Deno executable.
 
 ```sh
 rust/target/release/sillytavern-rebuild plugins install <git-url>
 rust/target/release/sillytavern-rebuild plugins update
 ```
 
-Installation uses the lowercased repository name as the plugin ID. IDs accept
-`a-z`, digits, `_` and `-`. Ship an executable at `plugins/<id>/plugin`
-(`plugin.exe` on Windows) or a Cargo project with a binary target named
-`plugin`. For source installs the manager runs `cargo build --release --bin
-plugin --target-dir target` and launches `target/release/plugin`. You can also
-place a prebuilt executable directly in the plugin directory.
+Restart after a manual installation or update. `enableServerPluginsAutoUpdate` controls Git updates during startup.
 
-Updates use system Git to fast-forward the current tracking branch and rebuild
-changed sources. Restart after a manual update. Set
-`enableServerPluginsAutoUpdate: false` to skip updates at startup.
+## Plugin interface
 
-## Process protocol
+The loader accepts `.js`, `.cjs`, `.mjs` files and packages. In each directory it tries `package.json`'s `main`, then `index.js`, `index.cjs` and `index.mjs`. The plugin exports `info` with `id`, `name` and `description`, an `init(router)` function and an optional `exit()` function. The ID determines the route under `/api/plugins/<id>`. The router is an Express 4 router. Plugins can subscribe to `process.serverEvents` for `server-started`.
 
-1. Read one line of JSON from stdin. The `init` event includes `id`, `mount`,
-   `configPath`, `dataRoot`, `commandLineArgs` and a private `token`.
-2. Bind HTTP on `127.0.0.1:0`. Within ten seconds print one JSON line containing
-   the assigned port, for example `{"port":43210}`, and flush stdout. Send
-   logs to stderr. Keep reading stdin for the `server-started` event with the
-   server's public `url`.
-3. Verify `X-SillyTavern-Plugin-Host-Token` against the startup token on every
-   request. The host performs login and CSRF checks, then forwards the original
-   `/api/plugins/<id>` path, query, method and body. Streaming responses and
-   redirects pass through. The host replaces incoming `X-SillyTavern-Plugin-Host-*`
-   headers and removes them from responses. `Profile` contains Base64-encoded
-   JSON with `handle`, `name`, `admin`, `created` and `enabled`. `Secure` indicates
-   TLS. `Peer` and `Session-Version` are supplied when available.
-4. On stdin EOF, close the listener, finish cleanup and exit. The host waits up
-   to three seconds before terminating the child.
+Plugins that import internal files from the former server, use native Node add-ons, or rely on additional unbundled npm dependencies require individual verification. The router receives the authenticated profile, user directories and session.
 
-Run `cargo test --locked --manifest-path rust/Cargo.toml --test native_plugins`
-to exercise installation, updates and HTTP forwarding with the
-[Rust fixture](tests/fixtures/plugin.rs).
+Run `cargo test --locked --manifest-path rust/Cargo.toml --test server_plugins` to check installation, updates, route registration, sessions, streaming and shutdown.

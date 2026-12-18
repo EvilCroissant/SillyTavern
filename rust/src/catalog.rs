@@ -14,7 +14,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{OriginalUri, Path as UrlPath, Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, post},
 };
@@ -165,8 +165,7 @@ async fn settings(Profile(app): Profile, body: Option<Json<Value>>) -> Response 
             && settings_catalog::lazy_quick_replies(&app)
             && body.is_some_and(|value| value["supportsLazyQuickReplies"] == true);
         let raw = fs::read_to_string(storage::path(&app.user_data.profile, &["settings.json"])?)?;
-        let mut world_names = worldinfo::names(&app)?;
-        world_names.sort_by(|left, right| js_locale::compare(left, right));
+        let world_names = worldinfo::names(&app)?;
         let mut result = json!({
             "settings": raw,
             "enable_extensions": extensions,
@@ -400,7 +399,44 @@ async fn asset(
     if request.method() != Method::HEAD {
         *request.method_mut() = Method::GET;
     }
-    serve(request, storage::path(&base, &parts)?).await
+    let file = storage::path(&base, &parts)?;
+    let mime = mime_guess::from_path(&file).first_raw().unwrap_or_default();
+    let firefox = request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|agent| agent.contains("Firefox/"));
+    let mut response = serve(request, file).await?;
+    if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+        if mime == "text/xml" && response.status().is_success() {
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml"),
+            );
+        }
+        if matches!(
+            mime,
+            "text/html"
+                | "application/xhtml+xml"
+                | "image/svg+xml"
+                | "text/xml"
+                | "application/xml"
+        ) {
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(
+                    "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
+                ),
+            );
+        }
+        if firefox && mime.starts_with("image/") {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("must-understand, no-store"),
+            );
+        }
+    }
+    Ok(response)
 }
 
 fn quick_reply_path(app: &App, payload: &Value) -> ApiResult<std::path::PathBuf> {

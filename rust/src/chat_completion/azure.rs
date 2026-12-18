@@ -240,13 +240,16 @@ async fn send_generation(
         payload.insert("logprobs".into(), json!(true));
     }
 
+    let mut headers = settings.headers("application/json", false)?;
+    let mut payload = Value::Object(payload);
+    super::additional::apply(body, &mut payload, &mut headers)?;
     let reply = app
         .model_http
         .fetch(
             Method::POST,
             url.as_str(),
-            settings.headers("application/json", false)?,
-            Some(json_bytes(&Value::Object(payload))),
+            headers,
+            Some(json_bytes(&payload)),
         )
         .await?;
     if storage::truthy(&body["stream"]) {

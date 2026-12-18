@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{AppState, model_compat};
 
 const DISABLED: &str =
-    "CORS proxy is disabled. Enable it in config.yaml or use the --cors-proxy flag.";
+    "CORS proxy is disabled. Enable it in config.yaml or use the --corsProxy flag.";
 
 pub fn routes() -> Router<AppState> {
     Router::new()

@@ -77,7 +77,7 @@ def compare_cors_proxy(node_args, rust_args, baseline, temp, env):
             return running(name, args + ["--corsProxy", str(enabled).lower()], cwd, temp, env)
 
         def check(servers, name, method, destination, code, expected, calls=(),
-                  request_body=NO_BODY, headers=None, reason=None, content_type=None):
+                  request_body=NO_BODY, headers=None, reason=None, content_type=None, csrf=True):
             nonlocal count, failures
             count += 1
             results = []
@@ -85,18 +85,17 @@ def compare_cors_proxy(node_args, rust_args, baseline, temp, env):
                 start = len(trace)
                 target = destination(server) if callable(destination) else address + destination
                 route = "/proxy/" + quote(target, safe="")
-                status, response_headers, body = server.send(method, route, request_body, headers, csrf=False)
+                request_headers = dict(headers or {})
+                if csrf and method not in ("GET", "HEAD"):
+                    request_headers.pop("Cookie", None)
+                    request_headers["X-CSRF-Token"] = server.csrf
+                status, response_headers, body = server.send(method, route, request_body, request_headers, csrf=False)
                 results.append(((status, body, response_headers.get("Content-Type"),
                                  response_headers.get("Content-Encoding"),
                                  response_headers.get("X-Fixture-Reply"),
                                  server.last_reason if reason else None), trace[start:]))
             expected_result = ((code, expected, content_type, None, None, reason), list(calls))
-            rust_expected = expected_result
-            if expected == DISABLED.encode():
-                # The disabled response documents the server's own CLI flag.
-                rust_expected = ((code, DISABLED.replace("--corsProxy", "--cors-proxy").encode(),
-                                  content_type, None, None, reason), list(calls))
-            if results != [expected_result, rust_expected]:
+            if results != [expected_result, expected_result]:
                 failures += 1
                 print(f"FAIL {name}: Node={results[0]!r} Rust={results[1]!r} expected={expected_result!r}",
                       flush=True)
@@ -131,6 +130,10 @@ def compare_cors_proxy(node_args, rust_args, baseline, temp, env):
                 }
                 outgoing = encodings | {"authorization": "Bearer fixture", "x-fixture": "public",
                                         "content-type": "application/json"}
+                for method in ("POST", "PUT", "PATCH", "DELETE"):
+                    check(servers, f"CORS proxy {method} rejects invalid CSRF", method,
+                          "/echo", 403, b"Forbidden", headers=incoming, csrf=False,
+                          content_type="text/plain; charset=utf-8")
                 for method in ("POST", "PUT", "PATCH"):
                     body = b'{"prompt":"hello","n":2}'
                     check(servers, f"CORS proxy {method} forwards only allowed headers and JSON", method,

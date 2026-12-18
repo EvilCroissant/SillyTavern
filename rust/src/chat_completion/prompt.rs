@@ -614,3 +614,86 @@ fn expand(
         _ => Ok(value),
     }
 }
+
+pub(super) fn named_messages(
+    app: &App,
+    body: &mut Value,
+    cohere: bool,
+) -> Result<Vec<Value>, FetchError> {
+    let names = Names::from_body(body);
+    let Some(Value::Array(mut messages)) = body.get_mut("messages").map(Value::take) else {
+        return if cohere {
+            Err(FetchError::unknown("Expected messages"))
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let mut system = Vec::new();
+    if !cohere {
+        let count = messages
+            .iter()
+            .take_while(|message| message["role"] == "system")
+            .count();
+        for mut message in messages.drain(..count) {
+            if let Some(map) = message.as_object_mut() {
+                names.prefix_example(map)?;
+            }
+            system.push(storage::string_coercion(message.get("content")));
+        }
+    }
+    if messages.is_empty() {
+        let placeholder = catalog::config_json(
+            &app.config,
+            "promptPlaceholder",
+            json!("Let's get started."),
+        );
+        messages.push(json!({"role":"user","content":placeholder}));
+    }
+    let mut output: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+    if !system.is_empty() {
+        output.push(json!({"role":"system","content":system.join("\n\n").trim()}));
+    }
+    for mut message in messages {
+        if cohere && let Some(calls) = message["tool_calls"].as_array() {
+            message["content"] = if output
+                .last()
+                .is_some_and(|previous| previous["role"] == "assistant")
+            {
+                output.pop().unwrap()["content"].take()
+            } else {
+                let functions = calls
+                    .iter()
+                    .map(|call| call["function"]["name"].as_str().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                json!(format!("I'm going to call a tool for that: {functions}"))
+            };
+        }
+        if let Some(map) = message.as_object_mut()
+            && let Some(name) = map.get("name").cloned()
+        {
+            if map.get("role").is_some_and(|role| role == "system") {
+                if cohere {
+                    names.prefix_example(map)?;
+                }
+            } else {
+                prefix_message(map, &storage::string_coercion(Some(&name)))?;
+            }
+            map.shift_remove("name");
+        }
+        if !cohere
+            && let Some(previous) = output
+                .last_mut()
+                .filter(|prev| prev["role"] == message["role"])
+        {
+            previous["content"] = json!(format!(
+                "{}\n\n{}",
+                storage::string_coercion(previous.get("content")),
+                storage::string_coercion(message.get("content"))
+            ));
+        } else {
+            output.push(message);
+        }
+    }
+    Ok(output)
+}

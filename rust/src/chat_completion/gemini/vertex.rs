@@ -26,6 +26,13 @@ pub(super) enum Auth {
     Proxy(String),
 }
 
+pub(super) fn valid_region(body: &Value) -> bool {
+    !storage::truthy(&body["vertexai_region"])
+        || body["vertexai_region"]
+            .as_str()
+            .is_some_and(crate::model_compat::valid_host_label)
+}
+
 impl Auth {
     pub(super) async fn load(app: &AppState, body: &Value) -> Result<Self, FetchError> {
         if storage::truthy(&body["reverse_proxy"]) {

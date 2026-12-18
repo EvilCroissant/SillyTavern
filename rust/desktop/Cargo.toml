@@ -4,8 +4,3 @@ version = "1.19.1"
 edition = "2024"
 publish = false
 license = "AGPL-3.0-only"
-
-[dependencies]
-clap = { version = "4.6", features = ["derive"] }
-tao = "0.34"
-wry = "0.53"

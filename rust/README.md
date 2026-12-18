@@ -26,13 +26,19 @@ Profiles retain the existing PNG character cards, JSONL chats, account records, 
 
 ## Desktop
 
-Build the server first. The optional desktop launcher uses the platform WebView. Linux builds require GTK 3 and WebKitGTK 4.1 development packages. Windows uses WebView2. Each desktop launch starts its own Rust server in global mode. Pass server options after `--`.
+The desktop entry point uses Electron with a Rust server in global mode. Build the server first, install the frontend shell, and pass additional server arguments after `--`.
+
+```sh
+cargo build --locked --release --manifest-path rust/Cargo.toml
+npm ci --prefix src/electron
+npm run start:electron -- --width 900 --height 640
+```
+
+The optional Rust launcher locates the same Electron application under `src/electron/`. Install the desktop and server executables alongside each other when packaging. See [server plugins](PLUGINS.md) for plugin dependencies.
 
 ```sh
 cargo run --locked --release --manifest-path rust/desktop/Cargo.toml -- --width 900 --height 640
 ```
-
-For distribution, place `sillytavern-desktop` and `sillytavern-rebuild` in the same directory with the assets. Browser extensions continue to run in the page. Server plugins use the [native process protocol](PLUGINS.md).
 
 ## Containers
 
@@ -44,12 +50,24 @@ For a standalone container, build the image at the repository root and bind the 
 
 ```sh
 docker build -t sillytavern:rebuild .
-docker run --rm -p 127.0.0.1:8000:8000 -v tavern-config:/app/config -v tavern-data:/app/data sillytavern:rebuild
+docker run --rm -p 127.0.0.1:8000:8000 -v tavern-config:/home/node/app/config -v tavern-data:/home/node/app/data sillytavern:rebuild
 ```
 
 With `whitelistDockerHosts` enabled, the server resolves `host.docker.internal` and `gateway.docker.internal`. With the default loopback whitelist on a Linux Docker bridge, it also detects the private IPv4 gateway on the container's virtual Ethernet interface and allows that single address. A custom `whitelist` skips route detection. Set `whitelistDockerHosts: false` to use only the configured addresses. Configure these entries in `config.yaml`.
 
-The image uses `/app` as its application root. The Compose file mounts configuration, data, server plugins and browser extensions from `docker/`. The entrypoint uses UID and GID 1000 by default and accepts `PUID` and `PGID`. Use precompiled server plugins in the runtime image. Building plugins from source requires Cargo and a native toolchain.
+### Switching an existing develop installation
+
+Keep the same Compose project, hostname, ports, environment and volume sources. Once the rebuild image is published, change the image tag from `develop` to `rebuild` and recreate the service with `docker compose up -d --no-build --pull always sillytavern`. Run one server at a time on the data directory. Switch the tag back to `develop` and recreate the service to roll back.
+
+The image uses `/home/node/app` as its working directory. The existing `config`, `data`, `plugins`, `backups` and `public/scripts/extensions/third-party` mounts remain at their original paths. `/app` also points to this directory. The server reads existing YAML in place and fills missing defaults in memory. The data volume contains the account store, browser login signing key and user profiles. A stable hostname preserves the cookie name. Expired logins still require authentication.
+
+The entrypoint honors Docker `--user` and `PUID`/`PGID`. By default it uses the owner of `data/_storage` or, for a new installation, `data`. This includes UID 0 for root-owned installations. The old Compose command `node src/healthcheck.js` invokes the Rust heartbeat check through a dedicated shell entry point. Browser extensions use the original folders. The image bundles Deno and Express for [JavaScript server plugins](PLUGINS.md). The Rust server starts the plugin runtime only when server plugins are enabled and installed.
+
+Test both directions with disposable volumes and two locally available images.
+
+```sh
+python3 docker/test-image-switch.py --develop ghcr.io/evilcroissant/sillytavern:develop --rebuild sillytavern:rebuild
+```
 
 ## Verification
 
@@ -59,7 +77,7 @@ cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnin
 cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
-`runtime.rs` runs a copied binary with an empty executable search path and disposable user data. `native_plugins.rs` builds its fixture from local Rust sources. The optional HTTP comparison uses a temporary detached checkout of `develop`, Python 3, Git, Node, npm and OpenSSL. The reference dependencies are installed in the checkout. A preinstalled reference dependency tree can be supplied with `--node-modules PATH`.
+`runtime.rs` runs a copied binary with an empty executable search path and disposable user data. `server_plugins.rs` exercises CommonJS and ES module plugins. Install the [plugin dependencies](PLUGINS.md) before running it. The optional HTTP comparison uses a temporary detached checkout of `origin/develop`, Python 3, Git, Node, npm and OpenSSL. The reference dependencies are installed in the checkout. A preinstalled reference dependency tree can be supplied with `--node-modules PATH`.
 
 ```sh
 python3 rust/tests/parity.py

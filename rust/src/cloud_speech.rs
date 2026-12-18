@@ -423,6 +423,15 @@ fn volcengine_line(line: &[u8], output: &mut Vec<u8>, final_line: bool) -> Resul
 
 async fn volcengine(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
     let body = input(body);
+    let default_url = json!(VOLCENGINE_HOST);
+    let url = storage::string_coercion(Some(or(&body, "provider_endpoint", &default_url)));
+    if !crate::model_compat::https_on_domain(&url, &["bytedance.com", "volces.com"]) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Html("Volcengine endpoint must be an HTTPS URL on a Volcengine domain"),
+        )
+            .into_response();
+    }
     let (app_id, access_key) = tokio::join!(
         secret(&app, "volcengine_app_id"),
         secret(&app, "volcengine_access_key")
@@ -439,8 +448,6 @@ async fn volcengine(Profile(app): Profile, body: Option<Json<Value>>) -> Respons
     {
         return status(StatusCode::BAD_REQUEST);
     }
-    let default_url = json!(VOLCENGINE_HOST);
-    let url = storage::string_coercion(Some(or(&body, "provider_endpoint", &default_url)));
     let additions = json!({
         "mute_cut_threshold": "400", "mute_cut_remain_ms": "1",
         "explicit_language": "crosslingual", "enable_language_detector": true,

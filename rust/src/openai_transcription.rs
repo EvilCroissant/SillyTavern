@@ -236,16 +236,8 @@ async fn read_upload(
 }
 
 fn chutes_url(model: &str) -> Result<String, TranscriptionError> {
-    // The model is a subdomain selected by the client, and receives the Chutes key.
-    if model.is_empty()
-        || !model.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
-        return Err(TranscriptionError::Internal);
+    if !crate::model_compat::valid_host_label(model) {
+        return Err(TranscriptionError::BadRequest);
     }
     Ok(format!("https://{model}.chutes.ai/transcribe"))
 }

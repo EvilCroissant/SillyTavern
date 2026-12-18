@@ -17,7 +17,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{ApiError, ApiResult, App, AppState, storage};
+use crate::{ApiError, ApiResult, App, AppState, js_locale, storage};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -56,7 +56,16 @@ fn world_files(app: &App) -> ApiResult<Vec<(String, PathBuf)>> {
             files.push((stem.to_owned(), entry.path()));
         }
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by(|a, b| {
+        js_locale::compare(
+            a.1.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+            b.1.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+        )
+    });
     Ok(files)
 }
 
@@ -102,7 +111,11 @@ fn path(app: &App, name: &str) -> ApiResult<PathBuf> {
 }
 
 fn bad(message: &'static str) -> Response {
-    (StatusCode::BAD_REQUEST, message).into_response()
+    if message == "Bad Request" {
+        (StatusCode::BAD_REQUEST, message).into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, axum::response::Html(message)).into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,10 +125,14 @@ struct WorldQuery {
 
 async fn get_query(
     Profile(app): Profile,
-    Query(query): Query<WorldQuery>,
+    query: Result<Query<WorldQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let Some(name) = query.name.filter(|name| !name.is_empty()) else {
+    let Some(name) = query
+        .ok()
+        .and_then(|Query(query)| query.name)
+        .filter(|name| !name.is_empty())
+    else {
         return Ok(bad("Bad Request"));
     };
     storage::blocking(move || {
@@ -126,8 +143,17 @@ async fn get_query(
                 let response = if fresh(&headers, &etag) {
                     StatusCode::NOT_MODIFIED.into_response()
                 } else {
-                    let data: Value = serde_json::from_reader(BufReader::new(file))
-                        .map_err(ApiError::internal)?;
+                    let Ok(data) = serde_json::from_reader::<_, Value>(BufReader::new(file)) else {
+                        return Ok((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            [
+                                (header::CACHE_CONTROL, "no-store"),
+                                (header::VARY, "Cookie, Authorization"),
+                            ],
+                            "Internal Server Error",
+                        )
+                            .into_response());
+                    };
                     Json(data).into_response()
                 };
                 (response, "private, no-cache", Some(etag))
@@ -206,7 +232,9 @@ async fn get_body(Profile(app): Profile, body: Option<Json<Value>>) -> ApiResult
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 Ok(Json(json!({ "entries": {} })).into_response())
             }
-            Err(error) => Err(ApiError::internal(error)),
+            Err(_) => {
+                Ok((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response())
+            }
         }
     })
     .await
@@ -235,8 +263,9 @@ async fn delete(Profile(app): Profile, body: Option<Json<Value>>) -> ApiResult<R
     };
     storage::blocking(move || {
         let _lock = app.user_data.writes.blocking_lock();
-        fs::remove_file(path(&app, &storage::string_coercion(body.get("name")))?)
-            .map_err(ApiError::internal)?;
+        if fs::remove_file(path(&app, &storage::string_coercion(body.get("name")))?).is_err() {
+            return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response());
+        }
         Ok((StatusCode::OK, "OK").into_response())
     })
     .await

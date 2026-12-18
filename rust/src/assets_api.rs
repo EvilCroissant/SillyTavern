@@ -12,7 +12,6 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::post,
 };
-use reqwest::Method;
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 
@@ -248,10 +247,7 @@ async fn download(Profile(app): Profile, body: Option<Json<Value>>) -> Response 
         return status(StatusCode::BAD_REQUEST);
     };
     let Some(filename) = body.get("filename").and_then(Value::as_str) else {
-        return text_error(
-            StatusCode::BAD_REQUEST,
-            "Illegal character in filename; only alphanumeric, '_', '-' are accepted.",
-        );
+        return text_error(StatusCode::BAD_REQUEST, "Filename is required.");
     };
     if let Err(message) = validate_filename(filename) {
         return text_error(StatusCode::BAD_REQUEST, message);
@@ -280,11 +276,8 @@ async fn download(Profile(app): Profile, body: Option<Json<Value>>) -> Response 
     };
     let (temp_path, file_path) = destination;
 
-    let mut response = match app
-        .model_http
-        .fetch(Method::GET, &url, Default::default(), None)
-        .await
-    {
+    let domains = catalog::config_json(&app.config, "whitelistImportDomains", json!([]));
+    let mut response = match app.model_http.fetch_whitelisted(&url, &domains).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
             let error = FetchError::unknown(format!("Unexpected response {}", response.status()));
@@ -384,10 +377,7 @@ async fn delete(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
         return status(StatusCode::BAD_REQUEST);
     };
     let Some(filename) = body.get("filename").and_then(Value::as_str) else {
-        return text_error(
-            StatusCode::BAD_REQUEST,
-            "Illegal character in filename; only alphanumeric, '_', '-' are accepted.",
-        );
+        return text_error(StatusCode::BAD_REQUEST, "Filename is required.");
     };
     if let Err(message) = validate_filename(filename) {
         return text_error(StatusCode::BAD_REQUEST, message);
@@ -478,7 +468,11 @@ fn character_assets_blocking(
     for entry in fs::read_dir(directory)? {
         let name_part = entry?.file_name().to_string_lossy().into_owned();
         if name_part != ".placeholder" {
-            output.push(format!("/characters/{name}/{category}/{name_part}"));
+            output.push(
+                format!("/characters/{name}/{category}/{name_part}")
+                    .replace('#', "%23")
+                    .replace('?', "%3F"),
+            );
         }
     }
     Ok(output)

@@ -125,7 +125,7 @@ async fn import_url(Profile(app): Profile, body: Option<Json<Value>>) -> Respons
             };
             download_aicc(&app.model_http, &id).await
         }
-        _ => download_generic(&app.model_http, url).await,
+        _ => download_generic(&app, url).await,
     };
     match result {
         Ok(Some(file)) => file_response(file, true),
@@ -450,6 +450,20 @@ async fn download_chub(
     Ok(Some(png_file(&image, name, &card)?))
 }
 
+async fn card_avatar(http: &ModelHttp, url: &str) -> Result<Vec<u8>, String> {
+    let response = http
+        .fetch_untrusted(url)
+        .await
+        .map_err(|error| error.to_string())?;
+    let bytes = response
+        .error_for_status()
+        .map_err(|error| error.to_string())?
+        .bytes()
+        .await
+        .map_err(|error| error.to_string())?;
+    to_png(&bytes)
+}
+
 async fn download_pygmalion(http: &ModelHttp, id: &str) -> Result<Option<ImportedFile>, String> {
     let url = format!("https://server.pygmalion.chat/api/export/character/{id}/v2");
     let result = get_json(http, &url).await?;
@@ -457,10 +471,7 @@ async fn download_pygmalion(http: &ModelHttp, id: &str) -> Result<Option<Importe
         return Err("Invalid character data".into());
     };
     let avatar = if let Some(url) = card.pointer("/data/avatar").and_then(Value::as_str) {
-        match get_bytes(http, url, Default::default()).await {
-            Ok((bytes, _)) => to_png(&bytes),
-            Err(error) => Err(error),
-        }
+        card_avatar(http, url).await
     } else {
         Err("Character avatar missing".to_owned())
     };
@@ -528,9 +539,11 @@ async fn download_janitor(http: &ModelHttp, id: &str) -> Result<Option<ImportedF
     }))
 }
 
-async fn download_generic(http: &ModelHttp, url: &str) -> Result<Option<ImportedFile>, String> {
-    let response = http
-        .fetch(Method::GET, url, Default::default(), None)
+async fn download_generic(app: &App, url: &str) -> Result<Option<ImportedFile>, String> {
+    let domains = catalog::config_json(&app.config, "whitelistImportDomains", json!([]));
+    let response = app
+        .model_http
+        .fetch_whitelisted(url, &domains)
         .await
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
@@ -593,9 +606,8 @@ async fn download_perchance(http: &ModelHttp, slug: &str) -> Result<Option<Impor
     } else if let Some(url) =
         avatar_url.filter(|url| url.starts_with("https://") || url.starts_with("http://"))
     {
-        get_bytes(http, url, Default::default())
+        card_avatar(http, url)
             .await
-            .and_then(|(bytes, _)| to_png(&bytes))
             .unwrap_or_else(|_| include_bytes!("../../public/img/ai4.png").to_vec())
     } else {
         include_bytes!("../../public/img/ai4.png").to_vec()

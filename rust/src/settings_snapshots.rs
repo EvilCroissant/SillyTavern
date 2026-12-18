@@ -2,7 +2,7 @@ use crate::accounts::Profile;
 
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
@@ -131,14 +131,21 @@ pub fn make(app: &App, prevent_duplicates: bool) -> ApiResult<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if prevent_duplicates
-        && let Some(latest) = snapshots(app)?
-            .into_iter()
-            .max_by(|a, b| date(&a.stat).total_cmp(&date(&b.stat)))
-        && latest.stat.len() == current.metadata()?.len()
-        && fs::read(&latest.path)? == fs::read(&source)?
-    {
-        return Ok(());
+    if prevent_duplicates {
+        let directory = storage::path(&app.user_data.profile, &["backups"])?;
+        let prefix = prefix(app);
+        let latest = fs::read_dir(&directory)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix))
+            .max();
+        if let Some(name) = latest
+            && let Ok(path) = storage::safe_path(&directory, &[&name])
+            && let Ok(stat) = fs::metadata(&path)
+            && stat.len() == current.metadata()?.len()
+            && fs::read(&path)? == fs::read(&source)?
+        {
+            return Ok(());
+        }
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let name = format!("{}{stamp}.json", prefix(app));
@@ -217,26 +224,33 @@ async fn snapshot_file(app: AppState, body: Value, restore: bool) -> ApiResult<R
                 .into_response());
         }
         let path = storage::path(&app.user_data.profile, &["backups", name])?;
-        let mut source = match File::open(path) {
-            Ok(source) => source,
+        let _lock = restore.then(|| app.user_data.writes.blocking_lock());
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok((StatusCode::NOT_FOUND, "Not Found").into_response());
             }
-            Err(error) => return Err(error.into()),
+            Err(_) => {
+                return Ok(
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
+                );
+            }
         };
-        if restore {
-            let _lock = app.user_data.writes.blocking_lock();
-            let settings = storage::path(&app.user_data.profile, &["settings.json"])?;
-            storage::atomic_write(&settings, |writer| {
-                io::copy(&mut source, writer).map(|_| ())
-            })?;
-            Ok(StatusCode::NO_CONTENT.into_response())
-        } else {
-            let mut text = String::new();
-            use std::io::Read;
-            source.read_to_string(&mut text)?;
-            Ok(Html(text).into_response())
+        let text = String::from_utf8_lossy(&bytes);
+        if !restore {
+            return Ok(Html(text.into_owned()).into_response());
         }
+        let content = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        if !matches!(serde_json::from_str::<Value>(content), Ok(Value::Object(_))) {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"The snapshot is not a valid settings file."})),
+            )
+                .into_response());
+        }
+        let settings = storage::path(&app.user_data.profile, &["settings.json"])?;
+        storage::atomic_write(&settings, |writer| writer.write_all(content.as_bytes()))?;
+        Ok(StatusCode::NO_CONTENT.into_response())
     })
     .await
 }

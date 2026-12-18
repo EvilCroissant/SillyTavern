@@ -24,9 +24,11 @@ mod cloud_speech;
 mod content_manager;
 mod cors;
 mod cors_proxy;
+mod custom_images;
 mod data_maid;
 mod extensions;
 mod files;
+mod fish_audio;
 mod generation;
 mod healthcheck;
 mod horde_api;
@@ -35,6 +37,7 @@ mod image_metadata;
 mod images;
 mod js_locale;
 mod kobold;
+mod legacy_routes;
 mod local_caption;
 mod local_classify;
 mod local_speech;
@@ -48,6 +51,7 @@ mod openai_media;
 mod openai_transcription;
 mod openai_video;
 mod plugin_host;
+mod provider_request;
 mod sd_api;
 mod search_api;
 mod secrets;
@@ -62,6 +66,7 @@ mod text_models;
 mod thumbnails;
 mod tokenizers;
 mod translate;
+mod uploads;
 mod vectors;
 mod worldinfo;
 
@@ -187,6 +192,7 @@ fn app_router(state: AppState, bundle: PathBuf) -> Router {
     let private = Router::new()
         .route("/version", get(version))
         .route("/api/ping", post(accounts::ping))
+        .merge(legacy_routes::routes())
         .merge(cors_proxy::routes())
         .merge(catalog::routes())
         .merge(settings_snapshots::routes())
@@ -195,6 +201,7 @@ fn app_router(state: AppState, bundle: PathBuf) -> Router {
         .merge(assets_api::routes())
         .merge(search_api::routes())
         .merge(sd_api::routes())
+        .merge(custom_images::routes())
         .merge(cloud_discovery::routes())
         .merge(cloud_generation::routes())
         .merge(cloud_images::routes())
@@ -206,6 +213,8 @@ fn app_router(state: AppState, bundle: PathBuf) -> Router {
         .merge(openai_transcription::routes())
         .merge(openai_video::routes())
         .merge(speech_providers::routes())
+        .merge(fish_audio::routes())
+        .merge(provider_request::routes())
         .merge(novelai_api::routes())
         .merge(horde_api::routes())
         .merge(content_manager::routes())
@@ -236,6 +245,7 @@ fn app_router(state: AppState, bundle: PathBuf) -> Router {
         .merge(accounts::private_routes())
         .merge(plugin_host::routes())
         .route("/api/{*path}", any(api_not_found))
+        .method_not_allowed_fallback(api_not_found)
         .layer(from_fn(accounts::require_login));
     let error_page = state.data_root.join("_errors/url-not-found.html");
     Router::new()
@@ -275,7 +285,8 @@ fn app_router(state: AppState, bundle: PathBuf) -> Router {
                 }))
                 .call_fallback_on_method_not_allowed(true),
         )
-        .layer(DefaultBodyLimit::max(500 * 1024 * 1024))
+        .layer(from_fn_with_state(state.clone(), uploads::middleware))
+        .layer(DefaultBodyLimit::disable())
         .layer(RequestDecompressionLayer::new())
         .layer(CompressionLayer::new().gzip(true))
         .layer(from_fn_with_state(state.clone(), csrf_guard))
@@ -472,7 +483,6 @@ fn random_csrf_token() -> Result<String, ApiError> {
 
 async fn csrf_guard(State(app): State<AppState>, request: Request, next: Next) -> Response {
     if !app.csrf_disabled
-        && !(app.cors_proxy_enabled && request.uri().path().starts_with("/proxy/"))
         && !matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
@@ -493,14 +503,7 @@ async fn csrf_guard(State(app): State<AppState>, request: Request, next: Next) -
                     .map(str::to_owned)
             });
         if token.is_none() || token != stored.as_deref() {
-            return (
-                StatusCode::FORBIDDEN,
-                axum::response::Html(concat!(
-                    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n",
-                    "<title>Error</title>\n</head>\n<body>\n<pre>Forbidden</pre>\n</body>\n</html>\n"
-                )),
-            )
-                .into_response();
+            return model_compat::status(StatusCode::FORBIDDEN);
         }
     }
     next.run(request).await
@@ -670,21 +673,29 @@ async fn serve(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .ssl
         .unwrap_or_else(|| catalog::config_bool(&config, "ssl.enabled", false))
     {
-        let cert = args.cert_path.take().map(PathBuf::from).unwrap_or_else(|| {
-            catalog::config_text(&config, "ssl.certPath")
-                .map_or_else(|| PathBuf::from("certs/cert.pem"), PathBuf::from)
-        });
-        let key = args.key_path.take().map(PathBuf::from).unwrap_or_else(|| {
-            catalog::config_text(&config, "ssl.keyPath")
-                .map_or_else(|| PathBuf::from("certs/privkey.pem"), PathBuf::from)
-        });
+        let cert = args
+            .cert_path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                catalog::config_text(&config, "ssl.certPath")
+                    .map_or_else(|| PathBuf::from("certs/cert.pem"), PathBuf::from)
+            });
+        let key = args
+            .key_path
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                catalog::config_text(&config, "ssl.keyPath")
+                    .map_or_else(|| PathBuf::from("certs/privkey.pem"), PathBuf::from)
+            });
         if let Some(message) = https::path_diagnostic(&root, &cert, &key) {
             eprintln!("{}", startup_report::red(message));
             std::process::exit(1);
         }
         let passphrase = args
             .key_passphrase
-            .take()
+            .clone()
             .or_else(|| catalog::config_text(&config, "ssl.keyPassphrase"))
             .unwrap_or_default();
         Some(https::server_context(
@@ -710,6 +721,7 @@ async fn serve(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let accounts = accounts::Accounts::open(&config, &root, &data_root, basic_auth)?;
     let errors = storage::safe_path(&data_root, &["_errors"])?;
     let admission = admission::Admission::from_config(
+        &root,
         &config,
         &errors,
         network_exposed,
@@ -804,6 +816,22 @@ async fn serve(mut args: Args) -> Result<(), Box<dyn std::error::Error>> {
             "whitelistMode": whitelist,
             "basicAuthMode": basic_auth,
             "heartbeatInterval": heartbeat_seconds,
+            "listenAddressIPv4": args.listen_address_ipv4.clone().or_else(|| catalog::config_text(&state.config, "listenAddress.ipv4")),
+            "listenAddressIPv6": args.listen_address_ipv6.clone().or_else(|| catalog::config_text(&state.config, "listenAddress.ipv6")),
+            "enableIPv4": listeners.ipv4,
+            "enableIPv6": listeners.ipv6,
+            "dnsPreferIPv6": args.dns_prefer_ipv6.unwrap_or_else(|| catalog::config_bool(&state.config, "dnsPreferIPv6", false)),
+            "enableKeepAlive": args.enable_keep_alive.unwrap_or_else(|| catalog::config_bool(&state.config, "enableKeepAlive", false)),
+            "browserLaunchEnabled": args.browser_launch_enabled.unwrap_or_else(|| catalog::config_bool(&state.config, "browserLaunch.enabled", false)),
+            "browserLaunchHostname": args.browser_launch_hostname.clone().or_else(|| catalog::config_text(&state.config, "browserLaunch.hostname")),
+            "browserLaunchPort": args.browser_launch_port.unwrap_or_else(|| catalog::config_number(&state.config, "browserLaunch.port", -1.0)),
+            "browserLaunchAvoidLocalhost": args.browser_launch_avoid_localhost.unwrap_or_else(|| catalog::config_bool(&state.config, "browserLaunch.avoidLocalhost", false)),
+            "requestProxyEnabled": args.request_proxy_enabled.unwrap_or_else(|| catalog::config_bool(&state.config, "requestProxy.enabled", false)),
+            "requestProxyUrl": args.request_proxy_url.clone().or_else(|| catalog::config_text(&state.config, "requestProxy.url")),
+            "requestProxyBypass": args.request_proxy_bypass.as_ref().map(|list|json!(list)).unwrap_or_else(|| catalog::config_json(&state.config, "requestProxy.bypass", json!([]))),
+            "certPath": args.cert_path.as_deref().map(|s| s.to_string_lossy().into_owned()).or_else(|| catalog::config_text(&state.config, "ssl.certPath")),
+            "keyPath": args.key_path.as_deref().map(|s| s.to_string_lossy().into_owned()).or_else(|| catalog::config_text(&state.config, "ssl.keyPath")),
+            "keyPassphrase": args.key_passphrase.clone().or_else(|| catalog::config_text(&state.config, "ssl.keyPassphrase")),
         }),
     )
     .await

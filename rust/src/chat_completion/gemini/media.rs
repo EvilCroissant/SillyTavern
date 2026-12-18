@@ -66,20 +66,30 @@ async fn native_tts(Profile(app): Profile, body: Option<Json<Value>>) -> Respons
 }
 
 async fn speech(app: &AppState, body: &Value) -> Result<Response, FetchError> {
-    let model = storage::string_coercion(body.get("model"));
-    let endpoint = media_endpoint(app, body, &model, "generateContent").await?;
+    let direct = body["api"] != "vertexai" && !storage::truthy(&body["reverse_proxy"]);
+    let model = match (direct, body["model"].as_str().unwrap_or_default()) {
+        (true, "" | "gemini-2.5-flash-preview-tts" | "gemini-3.1-flash-tts-preview") => {
+            "gemini-3.8-flash-lite-tts"
+        }
+        (true, "gemini-2.5-pro-preview-tts") => "gemini-3.8-flash-tts",
+        (false, "") => "gemini-3.1-flash-tts-preview",
+        (_, model) => model,
+    };
+    let endpoint = media_endpoint(app, body, model, "generateContent").await?;
     let mut text = Map::new();
     copy_as(&mut text, "text", body, "text");
     let mut voice = Map::new();
     copy_as(&mut voice, "voiceName", body, "voice");
-    let request = json!({
+    let mut request = json!({
         "contents": [{"role": "user", "parts": [text]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": voice}},
         },
-        "safetySettings": safety(body["api"] == "vertexai"),
     });
+    if !direct {
+        request["safetySettings"] = Value::Array(safety(body["api"] == "vertexai"));
+    }
     let result = post_request(app, &endpoint, &request).await?;
     let code = result.status();
     let reply: Value = result.json().await.map_err(parse_failure)?;

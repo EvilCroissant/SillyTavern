@@ -318,6 +318,9 @@ pub(crate) fn crop_query(uri: &axum::http::Uri) -> Option<Value> {
 
 pub(crate) fn unique_character_name(directory: &Path, name: &str) -> ApiResult<String> {
     let base = storage::sanitize_filename(name);
+    if base.is_empty() {
+        return Ok(base);
+    }
     for index in 0..10_000 {
         let candidate = if index == 0 {
             base.clone()
@@ -331,6 +334,14 @@ pub(crate) fn unique_character_name(directory: &Path, name: &str) -> ApiResult<S
     Err(ApiError::internal(
         "Could not find an available character filename",
     ))
+}
+
+pub(crate) fn chats_folder(avatar: &str) -> Option<String> {
+    if avatar != storage::sanitize_filename(avatar) {
+        return None;
+    }
+    let folder = storage::sanitize_filename(&avatar.replacen(".png", "", 1));
+    (!folder.is_empty()).then_some(folder)
 }
 
 fn validate_character_filename(value: &str) -> Result<(), ApiError> {
@@ -360,11 +371,28 @@ async fn create(
     let (form, avatar) = character_form(request, &app).await?;
     storage::blocking(move || {
         let time = SystemTime::now();
-        let name = storage::sanitize_filename(&storage::string_coercion(form.get("ch_name")));
-        let explicit = form
-            .get("file_name")
-            .filter(|value| storage::truthy(value))
-            .map(|value| storage::string_coercion(Some(value)));
+        let Some(name) = form["ch_name"].as_str() else {
+            return Ok((StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response());
+        };
+        let explicit = storage::truthy(&form["file_name"]);
+        let requested = if explicit {
+            form["file_name"].as_str().unwrap_or_default()
+        } else {
+            name
+        };
+        if explicit
+            && (requested.contains(['/', '\0']) || (cfg!(windows) && requested.contains('\\')))
+        {
+            return Ok((StatusCode::BAD_REQUEST, "Bad Request").into_response());
+        }
+        let name = storage::sanitize_filename(requested);
+        if name.is_empty() {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                axum::response::Html("Error: invalid name."),
+            )
+                .into_response());
+        }
         let card = card_from_form(&form, &app.user_data.profile, time);
         let crop = crop_query(&uri);
         let input = avatar
@@ -375,9 +403,8 @@ async fn create(
             .or_else(|_| image_with_card(include_bytes!("../../public/img/ai4.png"), None, &card))
             .map_err(ApiError::internal)?;
         let _lock = app.user_data.writes.blocking_lock();
-        let filename = if let Some(filename) = explicit {
-            validate_character_filename(&filename)?;
-            filename
+        let filename = if explicit {
+            name
         } else {
             unique_character_name(&app.user_data.profile, &name)?
         };
@@ -417,18 +444,17 @@ fn copy_directory(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn rename(Profile(app): Profile, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    storage::blocking(move || {
+async fn rename(Profile(app): Profile, Json(body): Json<Value>) -> ApiResult<Response> {
+    let old_avatar = body["avatar_url"].as_str().unwrap_or_default().to_owned();
+    let name = storage::sanitize_filename(body["new_name"].as_str().unwrap_or_default());
+    let Some(old_name) = chats_folder(&old_avatar).filter(|_| !name.is_empty()) else {
+        return Ok((StatusCode::BAD_REQUEST, "Bad Request").into_response());
+    };
+    let renamed = storage::blocking(move || {
         let _lock = app.user_data.writes.blocking_lock();
-        let old_avatar = storage::string(&body, "avatar_url")?;
-        let requested_name = storage::string(&body, "new_name")?;
-        if old_avatar != storage::sanitize_filename(old_avatar) {
-            return Err(ApiError(StatusCode::FORBIDDEN, "Forbidden"));
-        }
-        let old_path = storage::path(&app.user_data.profile, &["characters", old_avatar])?;
+        let old_path = storage::path(&app.user_data.profile, &["characters", &old_avatar])?;
         let old_card: Value =
             serde_json::from_str(&metadata(&old_path)?).map_err(ApiError::internal)?;
-        let name = storage::sanitize_filename(requested_name);
         let filename = unique_character_name(&app.user_data.profile, &name)?;
         let mut card = old_card;
         card["name"] = json!(name);
@@ -442,8 +468,7 @@ async fn rename(Profile(app): Profile, Json(body): Json<Value>) -> ApiResult<Jso
             &app.user_data.profile,
             &["characters", &format!("{filename}.png")],
         )?;
-        let old_name = old_avatar.strip_suffix(".png").unwrap_or(old_avatar);
-        let old_chats = storage::path(&app.user_data.profile, &["chats", old_name])?;
+        let old_chats = storage::path(&app.user_data.profile, &["chats", &old_name])?;
         let new_chats = storage::path(&app.user_data.profile, &["chats", &filename])?;
         storage::atomic_write(&new_path, |writer| writer.write_all(&new_image))?;
         if old_chats.exists() && !new_chats.exists() {
@@ -453,30 +478,40 @@ async fn rename(Profile(app): Profile, Json(body): Json<Value>) -> ApiResult<Jso
         fs::remove_file(old_path)?;
         Ok(Json(json!({ "avatar": format!("{filename}.png") })))
     })
-    .await
+    .await;
+    Ok(match renamed {
+        Ok(value) => value.into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+    })
 }
 
 async fn delete(
     Profile(app): Profile,
     Json(body): Json<Value>,
 ) -> ApiResult<(StatusCode, &'static str)> {
-    let avatar = storage::string(&body, "avatar_url")?.to_owned();
-    if avatar != storage::sanitize_filename(&avatar) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "Forbidden"));
+    let avatar = body["avatar_url"].as_str().unwrap_or_default().to_owned();
+    if avatar.is_empty() || avatar.contains(['/', '\0']) || (cfg!(windows) && avatar.contains('\\'))
+    {
+        return Ok((StatusCode::BAD_REQUEST, "Bad Request"));
     }
-    let name = avatar.strip_suffix(".png").unwrap_or(&avatar).to_owned();
-    if name.is_empty() {
-        return Err(ApiError(StatusCode::FORBIDDEN, "Forbidden"));
-    }
+    let Some(name) = chats_folder(&avatar) else {
+        return Ok((StatusCode::FORBIDDEN, "Forbidden"));
+    };
     let delete_chats = body["delete_chats"] == true || body["delete_chats"] == 1;
     storage::blocking(move || {
         let _lock = app.user_data.writes.blocking_lock();
         let file = storage::path(&app.user_data.profile, &["characters", &avatar])?;
         if !file.exists() {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "Bad Request"));
+            return Ok((StatusCode::BAD_REQUEST, "Bad Request"));
         }
         let chats = storage::path(&app.user_data.profile, &["chats", &name])?;
         fs::remove_file(file)?;
+        let thumbnail = storage::path(&app.user_data.profile, &["thumbnails", "avatar", &avatar])?;
+        if let Err(error) = fs::remove_file(thumbnail)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("Could not remove thumbnail after deleting character: {error}");
+        }
         if delete_chats {
             match fs::remove_dir_all(chats) {
                 Ok(()) => {}

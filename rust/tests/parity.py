@@ -1049,6 +1049,15 @@ def compare(node, rust, snapshot_path, lazy_characters, node_data, rust_data):
     check("missing chat", "POST", "/api/chats/get", chat)
     check("save chat", "POST", "/api/chats/save", dict(chat, chat=records))
     check("saved chat", "POST", "/api/chats/get", chat)
+    for kind, endpoint, identifiers in (("character", "/api/chats", dict(chat, file_name="new-chat")),
+                                         ("group", "/api/chats/group", {"id": "new-group"})):
+        check(f"{kind} save header only", "POST", endpoint + "/save", dict(identifiers, chat=records[:1]))
+        check(f"{kind} read header only", "POST", endpoint + "/get", identifiers, expected=records[:1])
+        check(f"{kind} fill new chat header", "POST", endpoint + "/save", dict(identifiers, chat=records, new_chat=True))
+        check(f"{kind} reject new chat replacing messages with same slug", "POST", endpoint + "/save",
+              dict(identifiers, chat=records[:1], new_chat=True), status=400, expected={"error": "integrity"})
+        check(f"{kind} preserve existing messages", "POST", endpoint + "/get", identifiers, expected=records)
+        check(f"{kind} delete new chat", "POST", endpoint + "/delete", dict(identifiers, chatfile="new-chat.jsonl"))
     backup = "chat_parity-fixture_20260101-000000.jsonl"
     backup_contents = b'{"chat_metadata":{}}\n{"name":"Backup","mes":"From fixture","send_date":100}'
     for data_root in (node_data, rust_data):
@@ -1090,6 +1099,13 @@ def compare(node, rust, snapshot_path, lazy_characters, node_data, rust_data):
           dict(chat, file="parity-chat.jsonl", exportfilename="parity-chat.jsonl", format="jsonl"))
     check("export text chat", "POST", "/api/chats/export",
           dict(chat, file="parity-chat.jsonl", exportfilename="parity-chat.txt", format="txt"))
+    for directory in (node_data, rust_data):
+        (directory / "default-user/chats/default_Seraphina/invalid-lines.jsonl").write_bytes(
+            b'{"chat_metadata":{}}\ninvalid\n\n{"name":"User","mes":"After invalid line"}')
+    check("text export skips invalid lines", "POST", "/api/chats/export",
+          dict(chat, file="invalid-lines.jsonl", exportfilename="valid.txt", format="txt"),
+          expected={"message": "Chat saved to valid.txt", "result": "User: After invalid line\n\n"})
+    check("delete malformed chat fixture", "POST", "/api/chats/delete", dict(chat, chatfile="invalid-lines.jsonl"))
     check("export missing chat", "POST", "/api/chats/export",
           dict(chat, file="missing.jsonl", exportfilename="parity-chat.txt", format="txt"), status=404)
     check("delete overwritten fixture chat", "POST", "/api/chats/delete", dict(chat, chatfile="overwrite.jsonl"))
@@ -1183,8 +1199,35 @@ def compare(node, rust, snapshot_path, lazy_characters, node_data, rust_data):
                                     "mes": "Message", "extra": {}}])
     check_import("import empty CAI histories", "/api/chats/import", (*import_fields, ("file_type", "json")),
                  b'{"histories":{"histories":[]}}', {"res": True, "fileNames": []})
+    check_import("import CAI history with no messages", "/api/chats/import", (*import_fields, ("file_type", "json")),
+                 b'{"histories":{"histories":[{"msgs":[]}]}}', [imported_header])
     check_import("import invalid CAI histories", "/api/chats/import", (*import_fields, ("file_type", "json")),
-                 b'{"histories":{"histories":[{"msgs":[]}]}}', {"error": True})
+                 b'{"histories":{"histories":[{"msgs":null}]}}', {"error": True})
+    count += 1
+    histories = [{"msgs": [{"src": {"is_human": human}, "text": text}]} for human, text in ((True, "first"), (False, "second"))]
+    form, headers = multipart_form((*import_fields, ("file_type", "json")),
+                                   json.dumps({"histories": {"histories": histories}}).encode(), "multi.json")
+    for server in (node, rust):
+        status, _, data = server.send("POST", "/api/chats/import", form, headers)
+        filenames = json.loads(data).get("fileNames", [])
+        imported = [snapshot(server.send("POST", "/api/chats/get", dict(chat, file_name=filename)), ("send_date",))["body"]
+                    for filename in filenames]
+        if status != 200 or len(set(filenames)) != 2 or imported != [
+            [imported_header, {"name": "User", "is_user": True, "send_date": True, "mes": "first", "extra": {}}],
+            [imported_header, {"name": "Character", "is_user": False, "send_date": True, "mes": "second", "extra": {}}],
+        ]:
+            failures += 1
+            print(f"FAIL separate CAI histories on {server.url}: {filenames}, {imported}", flush=True)
+            break
+    else:
+        print("PASS separate CAI histories use distinct files", flush=True)
+    injected = {"chat_metadata": {"script_injects": {"x": {"value": "keep", "filter": "discard"}, "y": {"filter": False}}}}
+    imported = {"chat_metadata": {"script_injects": {"x": {"value": "keep"}, "y": {}}}}
+    upload = (json.dumps(injected) + "\n" + json.dumps(records[1])).encode()
+    check_import("remove imported character chat filters", "/api/chats/import", (*import_fields, ("file_type", "jsonl")),
+                 upload, [imported, records[1]])
+    check_import("remove imported group chat filters", "/api/chats/group/import", (),
+                 upload, [imported, records[1]], group=True)
     check_import("import invalid JSONL chat", "/api/chats/import", (*import_fields, ("file_type", "jsonl")),
                  b'{"unexpected":true}', {"error": True})
     check_import("import group chat", "/api/chats/group/import", (),
@@ -2251,7 +2294,6 @@ def compare_models(node, rust, address, replies, trace, node_data, rust_data):
         "/ooba/v1/models": (200, {}, known_models),
         "/ooba/v1/internal/model/info": (200, {}, {"model_name": "loaded.gguf"}),
         "/lmstudio/v1/models": (200, {"X-Powered-By": "Express"}, known_models),
-        "/together/api/models?&info": (200, {}, [{"name": "together-model", "ready": True}]),
         "/ollama/api/tags": (200, {}, {"models": [{"name": "llama:latest", "size": 123}]}),
         "/hf/info": (200, {}, {"model_id": "hf-fixture"}),
         "/tabby/v1/model/list": (200, {}, known_models),
@@ -2277,13 +2319,7 @@ def compare_models(node, rust, address, replies, trace, node_data, rust_data):
         "/ollama-failure/api/pull": (404, {}, b"missing model"),
         "/ollama-empty/api/generate": (200, {}, {"response": ""}),
         "/ollama-sse/api/generate": (200, {}, (b'{"response":"', 0.04, "你好".encode() + b'","thinking":"plan"}\n', 0.04, b'{"done":true}\n')),
-        "/openrouter/v1/chat/completions": (200, {}, {"choices": [{"message": {"content": "router"}}]}),
-        "/infer/v1/completions": (200, {}, {"choices": [{"message": {"content": "inferred"}, "index": 0}, {"text": "fallback", "logprobs": None}]}),
-        "/feather/v1/completions": (200, {}, reply),
         "/vllm/v1/completions": (200, {}, reply),
-        "/together/v1/completions": (200, {}, reply),
-        "/mancer/oai/v1/completions": (200, {}, reply),
-        "/dreamgen/api/openai/v1/completions": (200, {}, reply),
         "/tabby/v1/auth/permission": (200, {}, {"permission": "admin"}),
         "/tabby/v1/download": (202, {}, b""),
         "/user-tabby/v1/auth/permission": (200, {}, {"permission": "user"}),
@@ -2382,9 +2418,6 @@ def compare_models(node, rust, address, replies, trace, node_data, rust_data):
           expected={"result": "loaded.gguf", **known_models}, sent=last("/ooba/v1/internal/model/info"))
     check("text models LM Studio avoids ooba probes", f"{text}/status", api("/lmstudio", "ooba"),
           expected={"result": "fixture-model", **known_models}, sent=lambda records: len(records) == 1)
-    check("text models TogetherAI maps names", f"{text}/status", api("/together", "togetherai"),
-          expected={"result": "together-model", "data": [{"id": "together-model", "name": "together-model", "ready": True}]},
-          sent=last("/together/api/models?&info"))
     check("text models Ollama maps tags", f"{text}/status", api("/ollama", "ollama"),
           expected={"result": "llama:latest", "data": [{"id": "llama:latest", "name": "llama:latest", "size": 123}]})
     check("text models HuggingFace normalizes model list", f"{text}/status", api("/hf", "huggingface"),
@@ -2409,37 +2442,18 @@ def compare_models(node, rust, address, replies, trace, node_data, rust_data):
           expected="data: one\n\ndata: [DONE]\n\n")
     check("text models stream maps upstream 401 to 400", f"{text}/generate", api("/auth", "generic", stream=True),
           400, "upstream rejected")
-    check("text models reports missing server field", f"{text}/generate", {}, expected={
-        "error": True, "status": "UNKNOWN", "response": "Cannot read properties of undefined (reading 'indexOf')",
-    }, sent=none)
+    check("text models reject a missing server field", f"{text}/generate", {}, 400, "Bad Request", sent=none)
     check("text models private-address filter enforces configured addresses", f"{text}/generate",
           {"api_server": address.replace("127.0.0.1", "127.0.0.2"), "api_type": "generic"},
           expected={"error": True, "status": "UNKNOWN", "response":
                     f"request to {address.replace('127.0.0.1', '127.0.0.2')}/v1/completions failed, reason: "
                     "Blocked request to private IP address: 127.0.0.2. To allow it, add the address or its range to privateAddressWhitelist.allowedRanges in config.yaml."},
           sent=none)
-    check("text models OpenRouter routing fields", f"{text}/generate",
-          api("/openrouter", "openrouter", model="fixture", provider=["a", "b"], allow_fallbacks=False, quantizations=["fp8"], extra=True),
-          expected={"choices": [{"message": {"content": "router"}}]},
-          sent=last("/openrouter/v1/chat/completions",
-                    {"model": "fixture", "provider": {"allow_fallbacks": False, "order": ["a", "b"], "quantizations": ["fp8"]}},
-                    http_referer="https://sillytavern.app", x_title="SillyTavern"))
-    check("text models InfermaticAI maps completion choices", f"{text}/generate",
-          api("/infer", "infermaticai", prompt="fixture", min_tokens=2, echo=True),
-          expected={"choices": [{"text": "inferred", "index": 0}, {"text": "fallback", "logprobs": None}]},
-          sent=last("/infer/v1/completions", {"prompt": "fixture", "min_tokens": 2}))
-    for label, kind, path in (("Featherless", "featherless", "/feather"), ("vLLM", "vllm", "/vllm")):
-        check(f"text models {label} sampler allowlist", f"{text}/generate",
-              api(path, kind, prompt="fixture", guided_regex=".*", extra=True),
-              expected=reply, sent=last(f"{path}/v1/completions", {"prompt": "fixture", "guided_regex": ".*"}))
-    check("text models TogetherAI allowlist", f"{text}/generate",
-          api("/together", "togetherai", prompt="fixture", top_k=12, seed=5),
-          expected=reply, sent=last("/together/v1/completions", {"prompt": "fixture", "top_k": 12}))
-    for kind, path, destination in (("mancer", "/mancer", "/oai/v1/completions"),
-                                    ("dreamgen", "/dreamgen", "/api/openai/v1/completions")):
-        payload = api(path, kind, prompt="fixture", extra=True)
-        check(f"text models {kind} raw payload", f"{text}/generate", payload,
-              expected=reply, sent=last(path + destination, payload))
+    check("text models vLLM sampler allowlist", f"{text}/generate",
+          api("/vllm", "vllm", prompt="fixture", guided_regex=".*", extra=True),
+          expected=reply, sent=last("/vllm/v1/completions", {"prompt": "fixture", "guided_regex": ".*"}))
+    check("text models reject Mancer URLs outside the provider", f"{text}/generate",
+          api("/mancer", "mancer", prompt="fixture"), 400, "Bad Request", sent=none)
     check("text models Ollama options and config", f"{text}/generate",
           api("/ollama", "ollama", model="llama", prompt="fixture", num_batch=1, min_p=0.1, extra=True),
           expected={"response": "local caption"},
@@ -2674,6 +2688,14 @@ def compare_chat_completion(node, rust, address, replies, trace):
     check("chat models support provider-specific reverse proxy", f"{route}/status",
           openai_body | {"chat_completion_source": "mistralai"}, expected=models,
           upstream=sent("/chat-fixture/v1/models", authorization="Bearer synthetic-reverse"))
+    check("OpenAI output token selection and nested additional parameters", f"{route}/generate",
+          openai_body | {"max_completion_tokens": 256, "additional_parameters": {
+              "include_body": "- options: {first: 1, skip: 2}\n- options: {second: 3}\n- max_completion_tokens: 400",
+              "exclude_body": "[options.skip]", "include_headers": "X-Tenant: fixture\nAuthorization: ignored",
+          }}, expected=completion,
+          upstream=sent("/chat-fixture/v1/chat/completions", {"model": "fixture-model", "messages": messages,
+                        "max_completion_tokens": 400, "options": {"first": 1, "second": 3}},
+                        authorization="Bearer synthetic-reverse", x_tenant="fixture"))
     check("chat generate sends OpenAI audio parts and null fields", f"{route}/generate",
           openai_body | {"messages": [{"role": "user", "content": [
               {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,Zm9v"}}, {"type": "text", "text": "Hear this"},
@@ -3411,8 +3433,8 @@ def check_google_contract(check, call, address, replies):
         {"id": "first", "function": {"name": "lookup", "arguments": '{"term":"x"}'}},
         {"id": "second", "function": {"name": "lookup", "arguments": "legacy"}, "signature": "call-sig"},
     ]
-    signed_prefill = {"text": "Prefill\n\nLast", "thoughtSignature": "text-sig"}
-    check("Gemini 3.7 maps multimodal tools, flattens schema, suppresses sampling and merges signed prefill", generation,
+    signed_prefill = {"text": "Prefill", "thoughtSignature": "text-sig"}
+    check("Gemini 3.7 maps multimodal tools, flattens schema, suppresses sampling and keeps signed prefill separate", generation,
           generation_base | {
               "messages": [
                   {"role": "system", "name": "example_assistant", "content": "Instruction"},
@@ -3437,7 +3459,7 @@ def check_google_contract(check, call, address, replies):
                   ]},
                   {"role": "user", "parts": [
                       {"functionResponse": {"name": "lookup", "response": {"name": "lookup", "content": "Tool result"}}},
-                      signed_prefill, signed_prefill,
+                      signed_prefill, {"text": "Last"},
                   ]},
               ], "systemInstruction": {"parts": [{"text": "Character: Instruction"}]},
               "safetySettings": safety, "generationConfig": {
@@ -3630,7 +3652,136 @@ def check_google_contract(check, call, address, replies):
 
 
 
+def compare_hosted_chat_models(node_args, rust_args, baseline, temp, env):
+    providers = {
+        "ai21": ("api.ai21.com", "/studio/v1/chat/completions"),
+        "cohere": ("api.cohere.ai", "/v2/chat"),
+        "minimax": ("api.minimax.io", "/v1/chat/completions"),
+        "aimlapi": ("api.aimlapi.com", "/v1/chat/completions"),
+        "chutes": ("llm.chutes.ai", "/v1/chat/completions"),
+        "electronhub": ("api.electronhub.ai", "/v1/chat/completions"),
+        "workers_ai": ("api.cloudflare.com", "/client/v4/accounts/test-account/ai/v1/chat/completions"),
+        "fireworks": ("api.fireworks.ai", "/inference/v1/chat/completions"),
+        "nanogpt": ("api.nano-gpt.com", "/api/v1/chat/completions"),
+    }
+    count = failures = 0
+    hosts = [host for host, _ in providers.values()]
+    directory = temp / "hosted-chat"
+    with https_upstream_fixture(directory, hosts) as (proxy, ca, _, replies, trace):
+        env = env | {"NODE_EXTRA_CA_CERTS": str(ca), "SILLYTAVERN_NANOGPT_USEDIRECTAPI": "true"}
+        commands = []
+        for name, command, flag in (("node", node_args, "--dataRoot"), ("rust", rust_args, "--data-root")):
+            profile = directory / name / "default-user"
+            profile.mkdir(parents=True)
+            secrets = {"api_key_" + kind: [{"id": kind, "value": "synthetic-" + kind, "active": True, "label": kind}]
+                       for kind in providers}
+            (profile / "secrets.json").write_text(json.dumps(secrets))
+            command = command.copy()
+            command[command.index(flag) + 1] = profile.parent
+            commands.append(command + ["--requestProxyEnabled", "true", "--requestProxyUrl", proxy])
+        with (running("Node hosted chat", commands[0], baseline, temp, env) as node,
+              running("Rust hosted chat", commands[1], ROOT, temp, env) as rust):
+            def check(kind, endpoint, body, path, reply):
+                nonlocal count, failures
+                count += 1
+                host = providers[kind][0]
+                replies[host, path] = (200, {}, reply)
+                records = []
+                for server in (node, rust):
+                    trace.clear()
+                    result = snapshot(server.send("POST", endpoint, body))
+                    records.append(result | {"calls": trace.copy()})
+                left, right = records
+                name = f"{kind} {endpoint} preserves the original request and response"
+                if (left != right or left["status"] != 200 or len(left["calls"]) != 1
+                        or left["calls"][0]["host"] != host or left["calls"][0]["path"] != path):
+                    failures += 1
+                    print(f"FAIL {name}: {difference(left, right) if left != right else left}", flush=True)
+                else:
+                    print(f"PASS {name}", flush=True)
+
+            route = "/api/backends/chat-completions"
+            for kind, (_, path) in providers.items():
+                body = {"chat_completion_source": kind, "model": "fixture", "workers_ai_account_id": "test-account",
+                        "messages": [{"role": "system", "name": "example_user", "content": "Instructions"},
+                                     {"role": "user", "name": "Alex", "content": "Hello"}, {"role": "user", "content": "Again"}],
+                        "max_tokens": 3500, "top_p": 0.4, "top_k": 55, "temperature": 0.27, "logprobs": 2, "seed": 42,
+                        "stream": False, "stop": ["end"], "enable_web_search": True, "n": 2, "reasoning_effort": "high",
+                        "include_reasoning": True, "user_name": "Reader", "tool_choice": "auto",
+                        "tools": [{"type": "function", "function": {"name": "test", "parameters": {
+                            "$schema": "app", "type": "object", "properties": {}}}}],
+                        "json_schema": {"name": "schema", "value": {"type": "object", "properties": {}}},
+                        "additional_parameters": {"include_body": "a: {test: true}\nb: false", "exclude_body": "[a.test, top_p]",
+                                                  "include_headers": "Authorization: ignored\nX-Tenant: example"}}
+                check(kind, f"{route}/generate", body, path, {"choices": [{"message": {"content": "ok"}}]})
+            for kind, path, reply in (
+                    ("workers_ai", "/client/v4/accounts/test-account/ai/models/search", {"result": [{"name": "name", "task": "text"}]}),
+                    ("fireworks", "/v1/accounts/fireworks/models", {"models": [{
+                        "contextLength": 8123, "name": "accounts/fireworks/models/glm-5p3", "displayName": "Demo"}]}),
+                    ("nanogpt", "/api/v1/models", {"data": [{"id": "demo"}]})):
+                check(kind, f"{route}/status", {"chat_completion_source": kind, "workers_ai_account_id": "test-account"}, path, reply)
+            check("minimax", "/api/sd/minimax/generate", {"model": "image-01-live", "prompt": "hi", "style_type": "fiction", "seed": 0},
+                  "/v1/image_generation", {"data": {"image_base64": ["Zm9v"]}})
+    print(f"{count - failures}/{count} hosted chat and image cases matched", flush=True)
+    return bool(failures)
+
+
+def compare_hosted_text_models(node_args, rust_args, baseline, temp, env):
+    hosts = ("api.together.xyz", "api.totalgpt.ai", "dreamgen.com", "openrouter.ai", "api.featherless.ai", "api.mancer.tech")
+    count = failures = 0
+    with https_upstream_fixture(temp / "hosted-text", hosts) as (proxy, ca, _, replies, trace):
+        flags = ["--requestProxyEnabled", "true", "--requestProxyUrl", proxy]
+        env = env | {"NODE_EXTRA_CA_CERTS": str(ca)}
+        with (running("Node hosted text", node_args + flags, baseline, temp, env) as node,
+              running("Rust hosted text", rust_args + flags, ROOT, temp, env) as rust):
+            def check(kind, host, path, fields, sent, reply, expected=None):
+                nonlocal count, failures
+                count += 1
+                replies[host, path] = (200, {}, reply)
+                endpoint = "status" if sent is None else "generate"
+                server_url = f"https://{host}" if kind == "mancer" else "https://unused.invalid"
+                body = {"api_type": kind, "api_server": server_url, **fields}
+                records = []
+                for server in (node, rust):
+                    trace.clear()
+                    result = snapshot(server.send("POST", f"/api/backends/text-completions/{endpoint}", body))
+                    records.append(result | {"calls": trace.copy()})
+                left, right = records
+                name = f"hosted text {kind} {endpoint} uses the provider host and request fields"
+                if (left != right or left["status"] != 200 or left["body"] != (expected if expected is not None else reply)
+                        or len(left["calls"]) != 1 or left["calls"][0]["host"] != host or left["calls"][0]["path"] != path
+                        or left["calls"][0]["body"] != sent):
+                    failures += 1
+                    print(f"FAIL {name}: {difference(left, right) if left != right else left}", flush=True)
+                else:
+                    print(f"PASS {name}", flush=True)
+
+            reply = {"choices": [{"text": "A reply"}]}
+            check("togetherai", "api.together.xyz", "/api/models", {}, None, [{"name": "together-model", "ready": True}],
+                  {"result": "together-model", "data": [{"id": "together-model", "name": "together-model", "ready": True}]})
+            check("togetherai", "api.together.xyz", "/v1/completions", {"prompt": "fixture", "top_k": 12, "seed": 5},
+                  {"prompt": "fixture", "top_k": 12}, reply)
+            check("openrouter", "openrouter.ai", "/api/v1/chat/completions",
+                  {"model": "fixture", "provider": ["a", "b"], "allow_fallbacks": False, "quantizations": ["fp8"], "extra": True},
+                  {"model": "fixture", "provider": {"allow_fallbacks": False, "order": ["a", "b"], "quantizations": ["fp8"]}},
+                  {"choices": [{"message": {"content": "router"}}]})
+            check("infermaticai", "api.totalgpt.ai", "/v1/completions", {"prompt": "fixture", "min_tokens": 2, "echo": True},
+                  {"prompt": "fixture", "min_tokens": 2},
+                  {"choices": [{"message": {"content": "inferred"}, "index": 0}, {"text": "fallback", "logprobs": None}]},
+                  {"choices": [{"text": "inferred", "index": 0}, {"text": "fallback", "logprobs": None}]})
+            check("featherless", "api.featherless.ai", "/v1/completions", {"prompt": "fixture", "guided_regex": ".*", "extra": True},
+                  {"prompt": "fixture", "guided_regex": ".*"}, reply)
+            for kind, host, path in (("mancer", "api.mancer.tech", "/oai/v1/completions"),
+                                     ("dreamgen", "dreamgen.com", "/api/openai/v1/completions")):
+                fields = {"prompt": "fixture", "extra": True}
+                check(kind, host, path, fields, fields | {"api_type": kind, "api_server": "https://" + host}, reply)
+    print(f"{count - failures}/{count} hosted text model cases matched", flush=True)
+    return bool(failures)
+
+
 def compare_model_proxy(node_args, rust_args, baseline, temp, env, address, replies, trace):
+    hosted_failed = compare_hosted_text_models(node_args, rust_args, baseline, temp, env)
+    chat_failed = compare_hosted_chat_models(node_args, rust_args, baseline, temp, env)
     model_url = "http://model-fixture.invalid"
     models = {"data": [{"id": "proxy-fixture-model"}]}
     model_reply = (200, {}, models)
@@ -3674,7 +3825,7 @@ def compare_model_proxy(node_args, rust_args, baseline, temp, env, address, repl
                 else:
                     print(f"PASS {name}", flush=True)
     print(f"{count - failures}/{count} outbound proxy cases matched", flush=True)
-    return bool(failures)
+    return bool(failures) or hosted_failed or chat_failed
 
 
 def compare_translation(node_args, rust_args, baseline, temp, env):
@@ -4030,6 +4181,7 @@ def compare_relocated_startup(rust_args, temp, env):
 
 def main():
     from access_log_cases import compare_access_log
+    from rebuild_cases import compare_rebuild
     from cloud_discovery_cases import compare_cloud_discovery
     from cloud_generation_cases import compare_cloud_generation
     from cloud_images_cases import compare_cloud_images
@@ -4045,7 +4197,7 @@ def main():
     from speech_provider_cases import compare_speech_providers
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--revision", default="develop", help="Node baseline Git revision")
+    parser.add_argument("--revision", default="origin/develop", help="Node baseline Git revision")
     parser.add_argument("--node-modules", type=Path, help="Dependencies installed from the Node baseline lockfile")
     parser.add_argument("--snapshot", type=Path, help="Write the Node response snapshots to this file")
     parser.add_argument("--lazy-characters", action="store_true", help="Enable character catalog startup")
@@ -4105,6 +4257,7 @@ def main():
                     extensions_failed = compare_extensions(node, rust, node_data, rust_data, baseline, temp)
                     data_maid_failed = compare_data_maid(node, rust, node_data, rust_data)
                     default_failed = compare(node, rust, args.snapshot, args.lazy_characters, node_data, rust_data)
+            rebuild_failed = compare_rebuild(node_args, rust_args, baseline, temp, env)
             admission_node_data, admission_rust_data = temp / "node-admission", temp / "rust-admission"
             saved = {key: [{"id": key, "label": key, "active": True, "value": value}]
                      for key, value in (("api_key_claude", "synthetic-key"), ("libre_url", "https://translation.invalid"))}
@@ -4236,7 +4389,7 @@ def main():
             local_caption_failed = compare_local_caption(node_args, rust_args, baseline, temp, env)
             local_classify_failed = compare_local_classify(node_args, rust_args, baseline, temp, env)
             local_speech_failed = compare_local_speech(node_args, rust_args, baseline, temp, env)
-            return any((default_failed, admission_failed, tls_failed, network_failed,
+            return any((default_failed, rebuild_failed, admission_failed, tls_failed, network_failed,
                         access_log_failed, accounts_failed,
                         account_auth_failed, extensions_failed, builtin_failed, models_failed,
                         chat_models_failed, providers_failed, model_proxy_failed, translation_failed,

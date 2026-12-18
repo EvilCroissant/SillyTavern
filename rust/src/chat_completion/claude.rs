@@ -60,10 +60,11 @@ async fn send_generation(
 ) -> Result<Response, FetchError> {
     let mut beta = vec!["output-128k-2025-02-19", "context-1m-2025-08-07"];
     let streaming = storage::truthy(&body["stream"]);
-    let payload = generation_payload(app, body, &mut beta)?;
+    let mut payload = generation_payload(app, body, &mut beta)?;
     let mut headers = request_headers(key)?;
     let beta = HeaderValue::from_str(&beta.join(",")).expect("static Claude beta feature names");
     headers.insert("anthropic-beta", beta);
+    super::additional::apply(body, &mut payload, &mut headers)?;
     let reply = app
         .model_http
         .fetch(Method::POST, url, headers, Some(json_bytes(&payload)))

@@ -376,6 +376,9 @@ fn validate_parameters(body: &Value, managed: bool, policy: &Policy<'_>) -> Resu
             .ok_or_else(|| AuthError::new(format!("{field} must be YAML text.")))?;
         let parsed = serde_yaml::from_str::<Value>(value)
             .map_err(|_| AuthError::new(format!("Invalid YAML in {field}.")))?;
+        if parsed.is_null() {
+            continue;
+        }
         if field == "custom_exclude_body" {
             if !matches!(
                 parsed,

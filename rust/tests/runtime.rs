@@ -90,6 +90,7 @@ async fn standalone_runtime() -> Result<()> {
     .await??;
     let client = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
     assert!(command(root).arg("--healthcheck").status().await?.success());
@@ -101,9 +102,12 @@ async fn standalone_runtime() -> Result<()> {
             .error_for_status()?;
         assert!(!response.bytes().await?.is_empty());
     }
+    let redirect = client.get(format!("{base}getcharacters")).send().await?;
+    assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(redirect.headers()[header::LOCATION], "/api/characters/all");
     assert_eq!(
         client
-            .get(format!("{base}getcharacters"))
+            .get(format!("{base}api/characters/all"))
             .send()
             .await?
             .status(),

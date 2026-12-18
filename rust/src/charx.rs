@@ -45,11 +45,8 @@ impl<'a> Charx<'a> {
                     .into_iter()
                     .find(|prefix| lower_uri.starts_with(prefix))?;
                 let path = normalize_path(&uri[prefix.len()..])?;
-                let extension = asset["ext"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim()
-                    .trim_start_matches('.');
+                let extension = asset["ext"].as_str().unwrap_or_default().trim();
+                let extension = extension.strip_prefix('.').unwrap_or(extension);
                 let extension = if extension.is_empty() {
                     Path::new(&path).extension()?.to_str()?
                 } else {
@@ -111,15 +108,8 @@ fn persist_asset(
         _ => ("misc", storage::path(profile, &["user", "images", name])?),
     };
     let lower_name = asset.name.to_lowercase();
-    let stem = match Path::new(&lower_name)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        Some(extension)
-            if extension == asset.extension || IMAGE_EXTENSIONS.contains(&extension) =>
-        {
-            &lower_name[..lower_name.len() - extension.len() - 1]
-        }
+    let stem = match lower_name.rsplit_once('.') {
+        Some((stem, extension)) if IMAGE_EXTENSIONS.contains(&extension) => stem,
         _ => &lower_name,
     };
     static NON_ALPHANUMERIC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9]+").unwrap());

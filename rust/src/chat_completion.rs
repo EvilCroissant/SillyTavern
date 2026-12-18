@@ -1,8 +1,10 @@
+mod additional;
 mod azure;
 mod caption;
 mod claude;
-mod custom;
+pub(crate) mod custom;
 pub(crate) mod gemini;
+mod hosted;
 mod openrouter;
 mod prompt;
 mod providers;
@@ -67,11 +69,11 @@ impl From<FetchError> for ConnectionError {
     }
 }
 
-fn api_root(kind: &str, body: &Value, generate: bool) -> Option<&'static str> {
+fn api_root(app: &AppState, kind: &str, body: &Value, generate: bool) -> Option<&'static str> {
     Some(match kind {
         "openai" => "https://api.openai.com/v1",
         "openrouter" => "https://openrouter.ai/api/v1",
-        "custom" => "",
+        "custom" | "workers_ai" => "",
         "mistralai" if !generate => "https://api.mistral.ai/v1",
         "cohere" if !generate => "https://api.cohere.ai/v1",
         "chutes" if !generate => "https://llm.chutes.ai/v1",
@@ -82,7 +84,7 @@ fn api_root(kind: &str, body: &Value, generate: bool) -> Option<&'static str> {
         "perplexity" if generate => "https://api.perplexity.ai",
         "groq" => "https://api.groq.com/openai/v1",
         "fireworks" if generate => "https://api.fireworks.ai/inference/v1",
-        "nanogpt" => "https://nano-gpt.com/api/v1",
+        "nanogpt" => crate::model_compat::nanogpt_api(app),
         "moonshot" => "https://api.moonshot.ai/v1",
         "pollinations" if !generate => "https://gen.pollinations.ai/text",
         "pollinations" if body["pollinations_endpoint"] == "anonymous" => {
@@ -109,7 +111,7 @@ async fn connection(
     if kind == "cometapi" {
         return Err(FetchError::unknown("This provider is temporarily disabled.").into());
     }
-    let root = api_root(kind, body, generate).ok_or(ConnectionError::Missing)?;
+    let root = api_root(app, kind, body, generate).ok_or(ConnectionError::Missing)?;
     let reverse_proxy = storage::truthy(&body["reverse_proxy"]);
     let supports_proxy = matches!(
         kind,
@@ -134,6 +136,13 @@ async fn connection(
             || storage::string_coercion(body.get("custom_url")),
             |auth| auth.endpoint.clone(),
         )
+    } else if kind == "workers_ai" {
+        format!(
+            "{}/v1",
+            hosted::workers_root(body).ok_or(ConnectionError::Missing)?
+        )
+    } else if kind == "nanogpt" {
+        format!("{root}/v1")
     } else if supports_proxy {
         let url = if reverse_proxy {
             storage::string_coercion(body.get("reverse_proxy"))
@@ -156,6 +165,7 @@ async fn connection(
     }
     if kind == "custom" {
         custom::merge_headers(&mut headers, &body["custom_include_headers"])?;
+        crate::model_compat::client_name_headers(&mut headers);
     }
     if kind == "zai" {
         headers.insert(
@@ -179,6 +189,9 @@ fn add_referrer(headers: &mut HeaderMap) {
 
 async fn models(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
     let body = body.map_or_else(|| json!({}), |Json(body)| body);
+    if matches!(source(&body), "workers_ai" | "fireworks") {
+        return hosted::models(&app, &body).await;
+    }
     if source(&body) == "azure_openai" {
         return azure::models(&app, &body).await;
     }
@@ -388,16 +401,15 @@ async fn generate_response(
         "/chat/completions"
     };
     request.extend(params);
-    if kind == "custom" {
-        custom::exclude(&mut request, &body["custom_exclude_body"]);
-    }
+    let mut request = Value::Object(request);
+    additional::apply(&body, &mut request, &mut connection.headers)?;
     let reply = app
         .model_http
         .fetch_with_redirect(
             Method::POST,
             &format!("{}{path}", connection.base),
             connection.headers,
-            Some(json_bytes(&Value::Object(request))),
+            Some(json_bytes(&request)),
             managed.is_none_or(|auth| !auth.has_key()),
         )
         .await?;
@@ -519,7 +531,6 @@ async fn body_parameters(
                 copy(&mut params, body, "logprobs");
             }
             if kind == "custom" {
-                custom::merge(&mut params, &body["custom_include_body"]);
                 if schema {
                     params.insert(
                         "response_format".into(),
@@ -535,6 +546,15 @@ async fn body_parameters(
             add_reasoning(&mut params, body, kind);
         }
         "openrouter" => openrouter::parameters(app, body, &mut params).await?,
+        "workers_ai" => {
+            copy(&mut params, body, "repetition_penalty");
+            if schema {
+                params.insert(
+                    "response_format".into(),
+                    json!({"type":"json_schema", "json_schema": body["json_schema"]["value"]}),
+                );
+            }
+        }
         "perplexity" => {
             copy(&mut params, body, "reasoning_effort");
             prompt::apply(app, body, "strict")?;

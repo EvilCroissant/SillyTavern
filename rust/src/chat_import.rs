@@ -1,8 +1,9 @@
 use crate::accounts::Profile;
 
 use std::{
-    io,
-    io::Write,
+    fs,
+    io::{self, BufWriter, Write},
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -57,11 +58,13 @@ async fn import(
     }
     storage::blocking(move || {
         let _lock = app.user_data.writes.blocking_lock();
-        let timestamp = SystemTime::now();
-        let date = storage::humanized_date_time(timestamp);
         let result = if group {
-            let target = storage::path(&app.user_data.profile, &["group chats", &format!("{date}.jsonl")])?;
-            storage::atomic_write(&target, |writer| writer.write_all(&upload))
+            let date = storage::humanized_date_time(SystemTime::now());
+            let target = storage::path(
+                &app.user_data.profile,
+                &["group chats", &format!("{date}.jsonl")],
+            )?;
+            storage::atomic_write(&target, |writer| import_group(&upload, writer))
                 .map(|()| json!({ "res": date }))
         } else {
             let user = if user.is_empty() { "User" } else { &user };
@@ -70,30 +73,16 @@ async fn import(
             } else {
                 &character
             };
-            let name = format!("{character} - {date} imported.jsonl");
             let directory = avatar.replacen(".png", "", 1);
-            let path = storage::path(&app.user_data.profile, &["chats", &directory, &name])?;
-            let text = String::from_utf8_lossy(&upload);
-            let written = match format.as_str() {
-                "jsonl" => storage::atomic_write(&path, |writer| import_jsonl(&text, writer)).map(|()| true),
-                "json" => match serde_json::from_str::<Value>(&text) {
-                    Ok(root) if root.get("savedsettings").is_none() && root.get("histories").is_some() => {
-                        let histories = &root["histories"]["histories"];
-                        if !root["histories"].is_null() && (histories.is_null() || histories.as_array().is_some_and(Vec::is_empty)) {
-                            Ok(false)
-                        } else {
-                            // The reference's CAI converter fails for nonempty histories.
-                            Err(io::Error::other("CAI history conversion failed"))
-                        }
-                    }
-                    Ok(root) => storage::atomic_write(&path, |writer| {
-                        import_json(&root, user, character, timestamp, writer)
-                    }).map(|()| true),
-                    Err(error) => Err(io::Error::other(error)),
-                },
-                _ => Err(io::Error::other("Unknown chat format")),
-            };
-            written.map(|written| json!({ "res": true, "fileNames": if written { vec![name] } else { Vec::new() } }))
+            let path = storage::path(&app.user_data.profile, &["chats", &directory])?;
+            import_character_chats(
+                &path,
+                &format,
+                user,
+                character,
+                &String::from_utf8_lossy(&upload),
+            )
+            .map(|names| json!({ "res": true, "fileNames": names }))
         };
         if let Err(error) = &result {
             eprintln!("Chat import failed: {error}");
@@ -101,6 +90,160 @@ async fn import(
         Ok(Json(result.unwrap_or_else(|_| json!({ "error": true }))).into_response())
     })
     .await
+}
+
+fn remove_inject_filters(header: &mut Value) -> bool {
+    let Some(injects) = header
+        .get_mut("chat_metadata")
+        .and_then(|metadata| metadata.get_mut("script_injects"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for inject in injects.values_mut().filter_map(Value::as_object_mut) {
+        changed |= inject.shift_remove("filter").is_some();
+    }
+    changed
+}
+
+fn import_group(upload: &[u8], output: &mut impl Write) -> io::Result<()> {
+    let first = upload
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    if let Ok(mut header) = serde_json::from_slice::<Value>(first)
+        && remove_inject_filters(&mut header)
+    {
+        serde_json::to_writer(&mut *output, &header).map_err(io::Error::other)?;
+        return output.write_all(&upload[first.len()..]);
+    }
+    output.write_all(upload)
+}
+
+fn import_character_chats(
+    dir: &Path,
+    format: &str,
+    user: &str,
+    character: &str,
+    text: &str,
+) -> io::Result<Vec<String>> {
+    let now = SystemTime::now();
+    let root = match format {
+        "jsonl" => {
+            let name = format!(
+                "{character} - {} imported.jsonl",
+                storage::humanized_date_time(now)
+            );
+            let path = storage::safe_path(dir, &[&name])?;
+            storage::atomic_write(&path, |writer| import_jsonl(text, writer))?;
+            return Ok(vec![name]);
+        }
+        "json" => serde_json::from_str::<Value>(text).map_err(io::Error::other)?,
+        _ => return Err(io::Error::other("Unknown chat format")),
+    };
+    let mut names = Vec::new();
+    let result = if root.get("savedsettings").is_none() && root.get("histories").is_some() {
+        let histories = &root["histories"]["histories"];
+        if root["histories"].is_null() || !(histories.is_null() || histories.is_array()) {
+            return Err(io::Error::other("Invalid CAI histories"));
+        }
+        histories
+            .as_array()
+            .into_iter()
+            .flatten()
+            .try_for_each(|history| {
+                let messages = history["msgs"]
+                    .as_array()
+                    .ok_or_else(|| io::Error::other("Missing CAI messages"))?;
+                let name = save_import(dir, character, |writer| {
+                    import_cai(messages, user, character, writer)
+                })?;
+                names.push(name);
+                Ok(())
+            })
+    } else {
+        save_import(dir, character, |writer| {
+            import_json(&root, user, character, now, writer)
+        })
+        .map(|name| names.push(name))
+    };
+    if let Err(error) = result {
+        for name in names {
+            fs::remove_file(dir.join(name))?;
+        }
+        return Err(error);
+    }
+    Ok(names)
+}
+
+fn save_import(
+    dir: &Path,
+    character: &str,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<()>,
+) -> io::Result<String> {
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        write(&mut writer)?;
+        writer.flush()?;
+    }
+    temp.as_file().sync_all()?;
+    let base = format!(
+        "{character} - {} imported",
+        storage::humanized_date_time(SystemTime::now())
+    );
+    for index in 0..1000 {
+        let name = if index == 0 {
+            format!("{base}.jsonl")
+        } else {
+            format!("{base} ({index}).jsonl")
+        };
+        match temp.persist_noclobber(storage::safe_path(dir, &[&name])?) {
+            Ok(_) => return Ok(name),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => temp = error.file,
+            Err(error) => return Err(error.error),
+        }
+    }
+    Err(io::Error::other("Could not allocate an imported chat name"))
+}
+
+fn write_header(output: &mut impl Write) -> io::Result<()> {
+    let header = json!({ "chat_metadata": {}, "user_name": "unused", "character_name": "unused" });
+    serde_json::to_writer(output, &header).map_err(io::Error::other)
+}
+
+fn import_cai(
+    messages: &[Value],
+    user: &str,
+    character: &str,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    write_header(output)?;
+    for message in messages {
+        let source = message
+            .get("src")
+            .filter(|src| !src.is_null())
+            .ok_or_else(|| io::Error::other("Missing CAI source"))?;
+        let name = if storage::truthy(&source["is_human"]) {
+            user
+        } else {
+            character
+        };
+        let mut record = json!({ "name": name });
+        if let Some(human) = source.get("is_human") {
+            record["is_user"] = human.clone();
+        }
+        record["send_date"] = json!(storage::iso_date(SystemTime::now()));
+        if let Some(text) = message.get("text") {
+            record["mes"] = text.clone();
+        }
+        record["extra"] = json!({});
+        output.write_all(b"\n")?;
+        serde_json::to_writer(&mut *output, &record).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 fn import_jsonl(text: &str, output: &mut impl Write) -> io::Result<()> {
@@ -123,6 +266,9 @@ fn import_jsonl(text: &str, output: &mut impl Write) -> io::Result<()> {
         if !storage::truthy(&record) {
             output.write_all(line.as_bytes())?;
             continue;
+        }
+        if index == 0 {
+            remove_inject_filters(&mut record);
         }
         if let Some(message) = record["mes"]
             .get("message")
@@ -149,8 +295,7 @@ fn import_json(
     now: SystemTime,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    let header = json!({ "chat_metadata": {}, "user_name": "unused", "character_name": "unused" });
-    serde_json::to_writer(&mut *output, &header).map_err(io::Error::other)?;
+    write_header(output)?;
     let date = storage::iso_date(now);
     let mut message =
         |user: bool, name: &Value, text: Option<&Value>, date: &str| -> io::Result<()> {

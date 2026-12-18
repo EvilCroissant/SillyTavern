@@ -216,6 +216,23 @@ async fn cacheable_gemini(app: &AppState, model: &str) -> bool {
     cacheable
 }
 
+pub(super) fn cache_electronhub(app: &AppState, body: &mut Value) -> Result<(), FetchError> {
+    if body["model"]
+        .as_str()
+        .is_some_and(|model| model.starts_with("claude-"))
+        && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+    {
+        let (system, depth, ttl) = claude_cache_config(app);
+        if system {
+            cache_system(messages, Some(ttl));
+        }
+        if let Some(depth) = depth {
+            cache_depth(messages, depth, ttl)?;
+        }
+    }
+    Ok(())
+}
+
 fn claude_cache_config(app: &AppState) -> (bool, Option<usize>, &'static str) {
     let depth = catalog::config_number(&app.config, "claude.cachingAtDepth", -1.0);
     let depth =

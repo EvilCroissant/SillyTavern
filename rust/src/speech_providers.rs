@@ -336,13 +336,8 @@ fn required(body: &Value, key: &str) -> ProviderResult<String> {
 }
 
 fn azure_url(region: &str, path: &str) -> ProviderResult<String> {
-    // The region occupies a single DNS label. Keep request credentials on Azure's host.
-    if region.is_empty()
-        || !region
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    if !crate::model_compat::valid_host_label(region) {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(format!(
         "https://{region}.tts.speech.microsoft.com/cognitiveservices/{path}"
@@ -363,11 +358,20 @@ async fn azure_list(Profile(app): Profile, body: Option<Json<Value>>) -> Respons
     async {
         let headers = azure_headers(&app).await?;
         let body = body.map_or(Value::Null, |Json(body)| body);
-        let url = azure_url(&required(&body, "region")?, "voices/list")?;
+        let url = azure_url(body["region"].as_str().unwrap_or_default(), "voices/list")?;
         json_response(upstream(&app, Method::GET, &url, headers, None).await?).await
     }
     .await
     .unwrap_or_else(status)
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 async fn azure_generate(Profile(app): Profile, body: Option<Json<Value>>) -> Response {
@@ -376,11 +380,13 @@ async fn azure_generate(Profile(app): Profile, body: Option<Json<Value>>) -> Res
         let body = body.map_or(Value::Null, |Json(body)| body);
         let text = required(&body, "text")?;
         let voice = required(&body, "voice")?;
-        let url = azure_url(&required(&body, "region")?, "v1")?;
+        let url = azure_url(body["region"].as_str().unwrap_or_default(), "v1")?;
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/ssml+xml"));
         headers.insert("x-microsoft-outputformat", HeaderValue::from_static("webm-24khz-16bit-mono-opus"));
         let lang = voice.splitn(3, '-').take(2).collect::<Vec<_>>().join("-");
-        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let text = escape_xml(&text);
+        let voice = escape_xml(&voice);
+        let lang = escape_xml(&lang);
         let ssml = format!(
             "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{lang}'><voice xml:lang='{lang}' name='{voice}'>{text}</voice></speak>"
         );

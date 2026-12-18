@@ -49,6 +49,7 @@ const SECRET_KEYS: &[&str] = &[
     "api_key_huggingface",
     "api_key_stability",
     "api_key_custom_openai_tts",
+    "api_key_custom_openai_sd",
     "api_key_tavily",
     "api_key_chutes",
     "api_key_electronhub",
@@ -71,6 +72,7 @@ const SECRET_KEYS: &[&str] = &[
     "api_key_zai",
     "api_key_siliconflow",
     "api_key_elevenlabs",
+    "api_key_fish_audio",
     "api_key_pollinations",
     "volcengine_app_id",
     "volcengine_access_key",
@@ -161,7 +163,11 @@ fn masked(value: &str) -> String {
 
 fn public_state(all: &Map<String, Value>, expose: bool) -> ApiResult<Value> {
     let mut state = Map::with_capacity(SECRET_KEYS.len());
-    for &key in SECRET_KEYS {
+    let hosts = all
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.starts_with("api_key_host_"));
+    for key in SECRET_KEYS.iter().copied().chain(hosts) {
         let entries = all
             .get(key)
             .and_then(Value::as_array)
