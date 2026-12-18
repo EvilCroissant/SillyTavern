@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readAllChunks, tryParse } from '../../src/util.js';
+import { json } from 'node:stream/consumers';
 
 export class MockServer {
     /** @type {string} */
@@ -54,10 +54,8 @@ export class MockServer {
         return new Promise((resolve, reject) => {
             this.server = http.createServer(async (req, res) => {
                 try {
-                    const body = await readAllChunks(req);
-                    const jsonBody = tryParse(body.toString());
                     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-                        const mockResponse = this.handleChatCompletions(jsonBody);
+                        const mockResponse = this.handleChatCompletions(await json(req));
                         res.writeHead(200, { 'Content-Type': 'application/json' });
                         res.end(JSON.stringify(mockResponse));
                     } else {

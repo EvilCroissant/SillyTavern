@@ -103,7 +103,8 @@ async function syntheticKey(page, provider, key) {
         return await writeSecret(key, `synthetic-${provider}`, `Synthetic ${provider}`, { activate: false });
     }, { key, provider });
     await page.selectOption('#custom_credential_select', JSON.stringify([key, id]));
-    await page.locator('dialog[open] .popup-button-ok').click();
+    const confirmation = page.getByRole('dialog').filter({ hasText: 'Send a key over HTTP?' });
+    await confirmation.getByRole('button', { name: 'Yes', exact: true }).click();
     await expect(page.locator('dialog[open]')).toHaveCount(0);
     return id;
 }
@@ -289,6 +290,7 @@ test('Custom setup and Profile journey through the installed extension', async (
         await page.locator('#customize_additional_parameters').click();
         await page.locator('#custom_include_body').fill('marker: manual-edit');
         await page.locator('dialog[open] .popup-button-ok').click();
+        await expect(page.locator('dialog[open]')).toHaveCount(0);
         await expect(page.locator('#api_key_custom')).toHaveValue('pending-unsaved-synthetic');
         await expect(page.locator('#model_custom_select option[value="discovered-model"]')).toHaveCount(1);
         expect(await page.evaluate(async () => (await import('/script.js')).online_status)).toBe(online);

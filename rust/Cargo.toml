@@ -1,0 +1,46 @@
+[package]
+name = "sillytavern-rebuild"
+version = "1.19.1"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+mime_guess = "2"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["brotli", "deflate", "gzip", "http2", "json", "rustls", "socks", "stream"] }
+ring = "0.17"
+sentencepiece-rs = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
+serde_yaml = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip", "decompression-gzip", "fs"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tiktoken-rs = "0.12"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+openssl = "0.10"
+tokio-openssl = "0.6"
+socket2 = "0.6"
+if-addrs = "0.16.0"
+unicode-normalization = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+git2 = { version = "0.21", default-features = false, features = ["https"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hf-tokenizers = { version = "0.22.2", package = "tokenizers", default-features = false, features = ["fancy-regex"] }
+flate2 = "1"
+hyper = { version = "1", features = ["http1"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls", "copy-dylibs"] }
+notify = "8"
+icu_collator = "2"
+icu_locale_core = "2"
+qs_rust = { version = "1.0.5", features = ["serde"] }

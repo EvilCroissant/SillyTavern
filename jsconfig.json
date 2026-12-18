@@ -15,7 +15,7 @@
         "**/node_modules/**",
         "**/dist/**",
         "**/.git/**",
-        "public/**",
+        "rust/**",
         "backups/**",
         "data/**",
         "cache/**",

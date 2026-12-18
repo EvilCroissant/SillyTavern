@@ -1,16 +1,16 @@
-#!/usr/bin/env bash
-
-# Make sure pwd is the directory of the script
+#!/bin/sh
+set -eu
 cd "$(dirname "$0")"
-
-if ! command -v npm &> /dev/null
-then
-    echo -e "\033[0;31mnpm could not be found in PATH. If the startup fails, please install Node.js from https://nodejs.org/\033[0m"
+if [ -x ./sillytavern-rebuild ]; then
+    exec ./sillytavern-rebuild "$@"
 fi
-
-echo "Installing Node Modules..."
-export NODE_ENV=production
-npm install --no-save --no-audit --no-fund --loglevel=error --no-progress --omit=dev --ignore-scripts
-
-echo "Entering SillyTavern..."
-node "server.js" "$@"
+if ! command -v cargo >/dev/null 2>&1; then
+    cargo_bin="${CARGO_HOME:-${HOME:-}/.cargo}/bin"
+    if [ ! -x "$cargo_bin/cargo" ]; then
+        echo 'Install Rust with Cargo to build SillyTavern from source.' >&2
+        exit 127
+    fi
+    export PATH="$cargo_bin:$PATH"
+fi
+cargo build --locked --release --manifest-path rust/Cargo.toml
+exec "${CARGO_TARGET_DIR:-rust/target}/release/sillytavern-rebuild" "$@"

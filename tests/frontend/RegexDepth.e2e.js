@@ -58,7 +58,11 @@ async function appendMessage(page, overrides = {}) {
 const textAt = (page, id) => page.locator(`#chat > .mes[mesid="${id}"] .mes_text`);
 
 test.describe('Display regex depth updates', () => {
-    test.beforeEach(testSetup.awaitST);
+    test.beforeEach(async ({ page }) => {
+        // Temporary regex rules belong to this page. Chat actions can schedule a settings save.
+        await page.route('**/api/settings/save', route => route.fulfill({ json: { result: 'ok' } }));
+        await testSetup.awaitST({ page });
+    });
 
     test('hides at depth five and restores after deletion without reloading or rewriting history', async ({ page }) => {
         await prepareChat(page);

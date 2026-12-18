@@ -1,6 +1,6 @@
 @echo off
 @setlocal enabledelayedexpansion
-pushd %~dp0
+pushd "%~dp0"
 
 echo Checking Git installation
 git --version > nul 2>&1
@@ -19,6 +19,12 @@ if not exist .git (
 REM Checking current branch
 FOR /F "tokens=*" %%i IN ('git rev-parse --abbrev-ref HEAD') DO SET CURRENT_BRANCH=%%i
 echo Current branch: %CURRENT_BRANCH%
+
+REM The Rust branch follows its configured tracking branch.
+if /i "!CURRENT_BRANCH!"=="rebuild" (
+    git pull --rebase --autostash
+    goto install
+)
 
 REM Checking for automatic branch switching configuration
 set AUTO_SWITCH=
@@ -94,17 +100,13 @@ git pull --rebase --autostash origin %TARGET_BRANCH%
 
 
 :install
-if %errorlevel% neq 0 (
+if errorlevel 1 (
     echo [91mThere were errors while updating.[0m
     echo See the update FAQ at https://docs.sillytavern.app/usage/update/#common-update-problems
     goto end
 )
 
-echo Installing npm packages and starting server
-set NODE_ENV=production
-call npm install --no-save --no-audit --no-fund --loglevel=error --no-progress --omit=dev --ignore-scripts
-node server.js %*
-
+call Start.bat %*
 :end
 pause
 popd

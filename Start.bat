@@ -1,7 +1,9 @@
 @echo off
-pushd %~dp0
-set NODE_ENV=production
-call npm install --no-save --no-audit --no-fund --loglevel=error --no-progress --omit=dev --ignore-scripts
-node server.js %*
-pause
-popd
+setlocal
+cd /d "%~dp0"
+if exist "sillytavern-rebuild.exe" (
+    "sillytavern-rebuild.exe" %*
+) else (
+    cargo run --locked --release --manifest-path rust\Cargo.toml -- %*
+)
+exit /b %errorlevel%

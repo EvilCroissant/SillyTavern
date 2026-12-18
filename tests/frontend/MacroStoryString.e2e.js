@@ -3,7 +3,9 @@ import path from 'node:path';
 
 import { test, expect } from '@playwright/test';
 import { testSetup } from './frontent-test-utils.js';
-import { serverDirectory } from '../../src/server-directory.js';
+import { fileURLToPath } from 'node:url';
+
+const serverDirectory = fileURLToPath(new URL('../../', import.meta.url));
 
 test.describe('MacroStoryString', () => {
     test.beforeEach(testSetup.awaitST);

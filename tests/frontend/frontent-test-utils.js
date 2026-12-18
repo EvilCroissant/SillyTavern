@@ -11,7 +11,7 @@ export const testSetup = {
     },
 
     /**
-     * Waits for SillyTavern to fully load by navigating to the home page and waiting for the preloader to disappear.
+     * Waits for SillyTavern to finish its startup event after navigating to the home page.
      * @param {Object} params
      * @param {import('@playwright/test').Page} params.page
      */
@@ -37,6 +37,19 @@ export const testSetup = {
             }
         }
         await page.waitForFunction('document.getElementById("preloader") === null', { timeout: 0 });
+        const startupStatus = (allowOnboarding = false) => {
+            const { eventSource, eventTypes } = window.SillyTavern?.getContext?.() ?? {};
+            if (eventSource?.autoFireLastArgs?.has(eventTypes?.APP_READY)) return 'ready';
+            if (allowOnboarding && document.querySelector('dialog[open] .onboarding')) return 'onboarding';
+            return false;
+        };
+        const initialStatus = await page.waitForFunction(startupStatus, true);
+        if (await initialStatus.jsonValue() === 'onboarding') {
+            const onboarding = page.locator('dialog[open]').filter({ has: page.locator('.onboarding') });
+            await onboarding.locator('.popup-button-ok').click();
+            // The welcome screen can still switch chats after the preloader disappears.
+            await page.waitForFunction(startupStatus);
+        }
     },
 
     /**

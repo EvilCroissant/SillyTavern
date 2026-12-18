@@ -1,11 +1,7 @@
 /* eslint-disable playwright/no-standalone-expect -- These parameterized Jest cases use test.each. */
-import { afterAll, beforeAll, describe, expect, jest, test } from '@jest/globals';
+import { describe, expect, jest, test } from '@jest/globals';
 import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import vm from 'node:vm';
-import express from 'express';
-import { setConfigFilePath } from '../src/util.js';
 
 const tokenizerSource = fs.readFileSync(new URL('../public/scripts/tokenizers.js', import.meta.url), 'utf8');
 const openaiSource = fs.readFileSync(new URL('../public/scripts/openai.js', import.meta.url), 'utf8');
@@ -219,45 +215,5 @@ describe('world info budget prefetch', () => {
         const large = 'x'.repeat(1024 * 1024);
         await context.getWorldInfoBudgetTokenCount(large, [{ content: large }, { content: 'b' }], 0, new Map());
         expect(batch.mock.calls[0][0]).toHaveLength(1);
-    });
-});
-
-describe('tokenizer HTTP endpoints', () => {
-    let server, baseUrl, directory, originalCwd;
-    beforeAll(async () => {
-        originalCwd = process.cwd();
-        process.chdir(fs.realpathSync(new URL('..', import.meta.url)));
-        directory = fs.mkdtempSync(path.join(os.tmpdir(), 'st-token-batch-'));
-        const config = path.join(directory, 'config.yaml');
-        fs.writeFileSync(config, 'enableDownloadableTokenizers: false\n');
-        setConfigFilePath(config);
-        const { router } = await import('../src/endpoints/tokenizers.js');
-        const app = express();
-        app.use(express.json());
-        app.use(router);
-        server = app.listen(0, '127.0.0.1');
-        await new Promise(resolve => server.once('listening', resolve));
-        baseUrl = `http://127.0.0.1:${server.address().port}`;
-    });
-    afterAll(async () => {
-        if (server) await new Promise(resolve => server.close(resolve));
-        fs.rmSync(directory, { recursive: true, force: true });
-        process.chdir(originalCwd);
-    });
-    async function post(route, messages, model) {
-        return fetch(`${baseUrl}/openai/${route}?model=${encodeURIComponent(model)}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(messages),
-        });
-    }
-    test.each(['gpt-4', 'gpt-3.5-turbo-0301', 'gemini-4-carbon'])('batch matches independent count requests for %s', async model => {
-        const messages = [{ role: 'system', content: '你好 Hello 👋' }, { role: 'user', content: '', name: '' }, { content: '超大文本\n'.repeat(1000) }];
-        const batch = await (await post('count-batch', messages, model)).json();
-        const serial = [];
-        for (const message of messages) serial.push((await (await post('count', [message], model)).json()).token_count);
-        expect(batch.token_counts).toEqual(serial);
-    });
-    test('accepts an empty batch and rejects non-array input', async () => {
-        expect(await (await post('count-batch', [], 'gpt-4')).json()).toEqual({ token_counts: [] });
-        expect((await post('count-batch', {}, 'gpt-4')).status).toBe(400);
     });
 });
