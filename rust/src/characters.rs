@@ -718,14 +718,30 @@ impl SummaryCache {
     }
 }
 
+fn summary_stamp(_file: &Path, stat: &fs::Metadata) -> Option<String> {
+    let stamp = crate::catalog::file_stamp(stat);
+    // NTFS can preserve the previous file's creation time when replacing a card.
+    #[cfg(windows)]
+    let stamp = {
+        let info = winapi_util::file::information(File::open(_file).ok()?).ok()?;
+        format!(
+            "{stamp}:{}:{}",
+            info.volume_serial_number(),
+            info.file_index()
+        )
+    };
+    Some(stamp)
+}
+
 fn character(app: &App, avatar: &str, summary_capacity: Option<usize>) -> ApiResult<Value> {
     if !avatar.ends_with(".png") {
         return Err(ApiError::bad("Invalid character avatar"));
     }
     let file = storage::path(&app.user_data.profile, &["characters", avatar])?;
     let stat = fs::metadata(&file)?;
-    let mut card = if let Some(capacity) = summary_capacity.filter(|size| *size > 0) {
-        let stamp = crate::catalog::file_stamp(&stat);
+    let mut card = if let Some(capacity) = summary_capacity.filter(|size| *size > 0)
+        && let Some(stamp) = summary_stamp(&file, &stat)
+    {
         let cache = || {
             app.user_data
                 .summaries

@@ -44,3 +44,6 @@ notify = "8"
 icu_collator = "2"
 icu_locale_core = "2"
 qs_rust = { version = "1.0.5", features = ["serde"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

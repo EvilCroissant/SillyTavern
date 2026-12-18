@@ -2501,6 +2501,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "winapi-util",
  "zip",
 ]
 
