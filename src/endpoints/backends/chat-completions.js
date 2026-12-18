@@ -59,6 +59,7 @@ import {
 } from '../../prompt-converters.js';
 
 import { readSecret, SECRET_KEYS } from '../secrets.js';
+import { NANOGPT_HOST } from '../../nanogpt-host.js';
 import {
     getTokenizerModel,
     getSentencepiceTokenizer,
@@ -85,7 +86,7 @@ const API_VERTEX_AI = 'https://us-central1-aiplatform.googleapis.com';
 const API_AI21 = 'https://api.ai21.com/studio/v1';
 const API_CHUTES = 'https://llm.chutes.ai/v1';
 const API_ELECTRONHUB = 'https://api.electronhub.ai/v1';
-const API_NANOGPT = 'https://nano-gpt.com/api/v1';
+const API_NANOGPT = `${NANOGPT_HOST}/api/v1`;
 const API_DEEPSEEK = 'https://api.deepseek.com/beta';
 const API_XAI = 'https://api.x.ai/v1';
 const API_AIMLAPI = 'https://api.aimlapi.com/v1';
@@ -1903,21 +1904,30 @@ router.post('/status', async function (request, statusResponse) {
                             }))
                         : [];
 
-                    // Add fast router versions for models that have them
-                    const fastRouters = {
-                        'accounts/fireworks/models/glm-5p2': 'accounts/fireworks/routers/glm-5p2-fast',
-                        'accounts/fireworks/models/kimi-k2p6': 'accounts/fireworks/routers/kimi-k2p6-fast',
-                        'accounts/fireworks/models/kimi-k2p7-code': 'accounts/fireworks/routers/kimi-k2p7-code-fast',
-                        'accounts/fireworks/models/kimi-k3': 'accounts/fireworks/routers/kimi-k3-fast',
+                    // Add router versions (fast, ultrafast) for models that have them
+                    const routerVariants = {
+                        fast: {
+                            'accounts/fireworks/models/glm-5p2': 'accounts/fireworks/routers/glm-5p2-fast',
+                            'accounts/fireworks/models/kimi-k2p6': 'accounts/fireworks/routers/kimi-k2p6-fast',
+                            'accounts/fireworks/models/kimi-k2p7-code': 'accounts/fireworks/routers/kimi-k2p7-code-fast',
+                            'accounts/fireworks/models/glm-5p3': 'accounts/fireworks/routers/glm-5p3-fast',
+                            'accounts/fireworks/models/kimi-k3': 'accounts/fireworks/routers/kimi-k3-fast',
+                        },
+                        ultrafast: {
+                            'accounts/fireworks/models/deepseek-v4p1-flash-1017': 'accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast',
+                            'accounts/fireworks/models/kimi-k3p1-pro': 'accounts/fireworks/routers/kimi-k3p1-pro-ultrafast',
+                        },
                     };
-                    for (const [standardId, fastId] of Object.entries(fastRouters)) {
-                        const standard = models.find(m => m.id === standardId);
-                        if (standard) {
-                            models.push({
-                                ...standard,
-                                id: fastId,
-                                name: standard.name + ' (fast)',
-                            });
+                    for (const [variant, routers] of Object.entries(routerVariants)) {
+                        for (const [standardId, routerId] of Object.entries(routers)) {
+                            const standard = models.find(m => m.id === standardId);
+                            if (standard) {
+                                models.push({
+                                    ...standard,
+                                    id: routerId,
+                                    name: `${standard.name} (${variant})`,
+                                });
+                            }
                         }
                     }
 
@@ -2831,7 +2841,7 @@ multimodalModels.post('/aimlapi', async (_req, res) => {
 
 multimodalModels.post('/nanogpt', async (_req, res) => {
     try {
-        const response = await fetch('https://nano-gpt.com/api/v1/models?detailed=true');
+        const response = await fetch(`${NANOGPT_HOST}/api/v1/models?detailed=true`);
 
         if (!response.ok) {
             return res.json([]);
